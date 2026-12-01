@@ -6,6 +6,8 @@ romper la API, y aquí se dice cómo.
 
 ## [Sin publicar]
 
+## [0.11.0-alpha.1] — 2026-12-01
+
 ### Añadido
 
 - **Salud acotada al operador**: `AdminController::health` → `OperatorConsole::health` →
