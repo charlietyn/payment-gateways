@@ -173,4 +173,12 @@ final class ConfiguredAccountsProviderTest extends TestCase
         $gateway = $this->accounts()->account('mp-ar')->gateway;
         self::assertSame('unsupported_account', $this->code(fn () => new Account('mp-ar', 'm', 'production', 'ARS', 1, $gateway, [], api: 'checkout_pro')));
     }
+
+    public function test_a_checkout_pro_account_cannot_read_a_dispute_and_says_so(): void
+    {
+        $account = $this->accounts(['api' => 'checkout_pro'])->account('mp-ar');
+        $reader = new \Ronu\PaymentGateways\Orchestration\GatewayDisputeEvidenceReader();
+        self::assertSame('dispute_lookup_unsupported', $this->code(fn () => $reader->read($account, 'pref-79153114180770', '123')));
+        self::assertSame([], $this->fake->requests);
+    }
 }
