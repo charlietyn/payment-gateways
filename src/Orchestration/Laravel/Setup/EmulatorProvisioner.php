@@ -83,11 +83,18 @@ final class EmulatorProvisioner
         if (($merchant['role'] ?? '') !== 'merchant' || empty($merchant['id'])) {
             throw new SetupFailure('emulator_merchant_conflict');
         }
-        $guard($merchant['id']);
+        // Mercado Pago names a seller with a NUMERIC id, and reads a dispute case with it (X-Caller-Id). The
+        // emulator correlates a case to a seller only through the application's providerMerchantId, so a new
+        // application gets one, derived from its name (stable across re-runs), and it is the account's
+        // merchant from the first payment: changing it later would change the account identity (0.11).
+        $sellerId = $driver === 'mercadopago' ? '7'.str_pad((string) hexdec(substr(hash('sha256', $name), 0, 12)), 15, '0', STR_PAD_LEFT) : null;
+        $accountMerchant = $sellerId ?? $merchant['id'];
+        $guard($accountMerchant);
         $secret = bin2hex(random_bytes(32));
-        $application = $this->request('POST', '/applications', ['name' => $name, 'provider' => $provider, 'ownerId' => $merchant['id'], 'webhookUrl' => $webhook, 'webhookSecret' => $secret]);
+        $application = $this->request('POST', '/applications', ['name' => $name, 'provider' => $provider, 'ownerId' => $merchant['id'], 'webhookUrl' => $webhook, 'webhookSecret' => $secret]
+            + ($sellerId === null ? [] : ['bankingProfile' => ['providerMerchantId' => $sellerId]]));
         $credentials = $application['credentials'] ?? [];
-        $values = ['merchant_id' => $merchant['id'], 'access_token' => (string) ($credentials[$driver === 'paypal' ? 'clientSecret' : 'accessToken'] ?? ''), 'webhook_secret' => $secret];
+        $values = ['merchant_id' => $accountMerchant, 'access_token' => (string) ($credentials[$driver === 'paypal' ? 'clientSecret' : 'accessToken'] ?? ''), 'webhook_secret' => $secret];
         if ($driver === 'paypal') {
             $values['client_id'] = (string) ($credentials['clientId'] ?? '');
         }

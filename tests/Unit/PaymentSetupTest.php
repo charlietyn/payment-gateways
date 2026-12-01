@@ -173,6 +173,35 @@ final class PaymentSetupTest extends TestCase
         self::assertSame($result['values']['webhook_secret'], $body['webhookSecret']);
     }
 
+    public function test_emulator_gives_a_new_mercadopago_application_a_numeric_seller_that_is_the_account_merchant(): void
+    {
+        $history = [];
+        $provisioner = $this->emulator([
+            $this->response($this->page([])), $this->response($this->page([])),
+            $this->response(['id' => 'usr_merchant1', 'role' => 'merchant']),
+            $this->response(['id' => 'app1', 'credentials' => ['accessToken' => 'token']]),
+        ], $history);
+        $guarded = null;
+        $result = $provisioner->provision('demo-mp', 'mercadopago', 'http://localhost:8000/client/payments/webhooks/mp', [], false, static function (string $merchant) use (&$guarded): void {
+            $guarded = $merchant;
+        });
+        $body = json_decode((string) $history[3]['request']->getBody(), true);
+        $seller = $body['bankingProfile']['providerMerchantId'];
+        // Numeric (what Mercado Pago reads a dispute with), stable for the name, and the account's merchant.
+        self::assertMatchesRegularExpression('/^7[0-9]{15}$/', $seller);
+        self::assertSame($seller, $result['values']['merchant_id']);
+        self::assertSame($seller, $guarded);
+        self::assertSame('usr_merchant1', $body['ownerId']);
+        $again = [];
+        $this->emulator([
+            $this->response($this->page([])), $this->response($this->page([])),
+            $this->response(['id' => 'usr_merchant1', 'role' => 'merchant']),
+            $this->response(['id' => 'app1', 'credentials' => ['accessToken' => 'token']]),
+        ], $again)->provision('demo-mp', 'mercadopago', 'http://localhost:8000/client/payments/webhooks/mp', [], false, static function (): void {
+        });
+        self::assertSame($seller, json_decode((string) $again[3]['request']->getBody(), true)['bankingProfile']['providerMerchantId']);
+    }
+
     public function test_emulator_finds_exact_name_across_pages_and_second_run_is_read_only(): void
     {
         $history = [];
@@ -507,7 +536,9 @@ final class PaymentSetupTest extends TestCase
 
     public function test_full_emulator_command_opens_only_after_success_and_second_run_is_unchanged(): void
     {
-        $existing = ['id' => 'app1', 'name' => 'demo-mp', 'ownerId' => 'merchant1', 'provider' => 'plaza', 'status' => 'active', 'webhookUrl' => 'http://localhost:8000/client/payments/webhooks/mp'];
+        // What the emulator answers for the application created in the first run: with the numeric seller.
+        $seller = '7'.str_pad((string) hexdec(substr(hash('sha256', 'demo-mp'), 0, 12)), 15, '0', STR_PAD_LEFT);
+        $existing = ['id' => 'app1', 'name' => 'demo-mp', 'ownerId' => 'merchant1', 'provider' => 'plaza', 'status' => 'active', 'webhookUrl' => 'http://localhost:8000/client/payments/webhooks/mp', 'bankingProfile' => ['providerMerchantId' => $seller]];
         $options = $this->enableEmulator([
             $this->response($this->page([])), $this->response($this->page([])),
             $this->response(['id' => 'merchant1', 'role' => 'merchant']),
