@@ -150,8 +150,41 @@ final class PostgresStore implements PaymentStore
         if ($accounts === [] || $limit < 1 || $limit > 100 || $offset < 0) {
             return ['items' => [], 'total' => 0];
         }
-        $where = ["i.data->>'account_alias' = ANY(?::text[])", "((i.data->>'project'=? AND i.data->>'tenant'=?)".($legacy ? " OR i.data->>'project' IS NULL" : '').')'];
-        $args = ['{'.implode(',', $accounts).'}', $project, $tenant];
+        [$condition, $args] = $this->operatorCondition($project, $tenant, $legacy, $accounts, $filters);
+        $total = (int) $this->query("SELECT count(*) FROM {$this->tables['intents']} i WHERE {$condition}", $args)->fetchColumn();
+        return ['items' => $this->operatorRows($condition, $args, $limit, $offset), 'total' => $total];
+    }
+
+    /**
+     * The rows of operatorIntents for a CSV export (0.11): at most $max, newest first. One row more is
+     * read only to tell the caller the export was cut.
+     *
+     * @param list<string> $accounts
+     * @param array<string, mixed> $filters
+     * @return array{items: list<array<string, mixed>>, truncated: bool}
+     */
+    public function operatorIntentsForExport(string $project, string $tenant, bool $legacy, array $accounts, array $filters, int $max): array
+    {
+        if ($accounts === [] || $max < 1 || $max > 10000) {
+            return ['items' => [], 'truncated' => false];
+        }
+        [$condition, $args] = $this->operatorCondition($project, $tenant, $legacy, $accounts, $filters);
+        $rows = $this->operatorRows($condition, $args, $max + 1, 0);
+        return ['items' => array_slice($rows, 0, $max), 'truncated' => count($rows) > $max];
+    }
+
+    /**
+     * Visibility (project + tenant + accounts; pre-0.10 intents only with the legacy grant) plus the
+     * operator filters. Exact matches on stored identifiers; the caller validates their shape.
+     *
+     * @param list<string> $accounts
+     * @param array<string, mixed> $filters
+     * @return array{0: string, 1: list<mixed>}
+     */
+    private function operatorCondition(string $project, string $tenant, bool $legacy, array $accounts, array $filters): array
+    {
+        [$visible, $args] = $this->visibility('i', $project, $tenant, $legacy, $accounts);
+        $where = [$visible];
         foreach (['state' => "i.data->>'state'", 'fulfillment' => "i.data->>'fulfillment'", 'account' => "i.data->>'account_alias'", 'reference' => 'i.reference::text'] as $key => $column) {
             if (isset($filters[$key])) {
                 $where[] = "{$column}=?";
@@ -164,12 +197,121 @@ final class PostgresStore implements PaymentStore
             $args[] = $filters['subject'];
             $args[] = addcslashes($filters['subject'], '%_\\').'#%';
         }
-        $condition = implode(' AND ', $where);
-        $total = (int) $this->query("SELECT count(*) FROM {$this->tables['intents']} i WHERE {$condition}", $args)->fetchColumn();
+        // When the payment was created: the instant the list shows (its create operation).
+        foreach (['createdFrom' => '>=', 'createdTo' => '<='] as $key => $comparison) {
+            if (isset($filters[$key])) {
+                $where[] = "EXISTS (SELECT 1 FROM {$this->tables['operations']} c WHERE c.intent_reference=i.reference AND c.kind='create' AND (c.data->>'created_at')::bigint {$comparison} ?)";
+                $args[] = (int) $filters[$key];
+            }
+        }
+        if (!empty($filters['attention'])) {
+            $where[] = $this->attentionPredicate();
+        }
+        return [implode(' AND ', $where), $args];
+    }
+
+    /**
+     * @param list<mixed> $args
+     * @return list<array<string, mixed>>
+     */
+    private function operatorRows(string $condition, array $args, int $limit, int $offset): array
+    {
         $rows = $this->query("SELECT i.data, (o.data->>'created_at')::bigint AS created_at FROM {$this->tables['intents']} i
             LEFT JOIN {$this->tables['operations']} o ON o.intent_reference=i.reference AND o.kind='create'
             WHERE {$condition} ORDER BY i.id DESC LIMIT {$limit} OFFSET {$offset}", $args)->fetchAll(PDO::FETCH_ASSOC);
-        return ['items' => array_values(array_map(fn (array $row): array => $this->decode($row['data']) + ['created_at' => $row['created_at'] === null ? null : (int) $row['created_at']], $rows)), 'total' => $total];
+        return array_values(array_map(fn (array $row): array => $this->decode($row['data']) + ['created_at' => $row['created_at'] === null ? null : (int) $row['created_at']], $rows));
+    }
+
+    /**
+     * Operator visibility over an intents alias: ONE predicate for the list, the export and the health.
+     *
+     * @param list<string> $accounts
+     * @return array{0: string, 1: list<mixed>}
+     */
+    private function visibility(string $alias, string $project, string $tenant, bool $legacy, array $accounts): array
+    {
+        return [
+            "{$alias}.data->>'account_alias' = ANY(?::text[]) AND (({$alias}.data->>'project'=? AND {$alias}.data->>'tenant'=?)".($legacy ? " OR {$alias}.data->>'project' IS NULL" : '').')',
+            ['{'.implode(',', $accounts).'}', $project, $tenant],
+        ];
+    }
+
+    /**
+     * «Needs attention» in SQL: one clause per condition OperatorConsole::incidents() reports. The two
+     * must agree; the PostgreSQL suite builds a payment per condition and checks both.
+     */
+    public function attentionPredicate(): string
+    {
+        $t = $this->tables;
+        return '('.implode(' OR ', [
+            "EXISTS (SELECT 1 FROM {$t['operations']} a WHERE a.intent_reference=i.reference AND a.data->>'state' IN ('UNKNOWN','SENDING'))",
+            "EXISTS (SELECT 1 FROM {$t['refunds']} a WHERE a.intent_reference=i.reference AND a.state IN ('SENDING','UNKNOWN','PENDING','FAILED'))",
+            "EXISTS (SELECT 1 FROM {$t['outbox']} a WHERE a.intent_reference=i.reference AND a.delivered_at IS NULL AND a.attempts>0)",
+            "EXISTS (SELECT 1 FROM {$t['reconciliation']} r WHERE r.reference=i.reference AND r.reconcile_attempts>=8 AND {$this->reconciliationPendingPredicate()})",
+            "i.data->>'fulfillment' IN ('rejected','compensation_required','compensation_requested','compensation_failed')",
+            "COALESCE(i.data->>'disputed_minor','0')<>'0'",
+            "COALESCE(i.data->>'charged_back_minor','0')<>'0'",
+        ]).')';
+    }
+
+    /**
+     * Queue health limited to what ONE operator may see (0.11). metrics() counts the whole database;
+     * shown in a back office it would disclose other tenants' work.
+     * - intents (reconciliation) and outbox (product delivery): joined to their intent, with the same
+     *   visibility as the list;
+     * - inbox (provider webhooks): no intent yet, hence no tenant: counted by the operator's accounts.
+     *
+     * @param list<string> $accounts
+     * @return array{queues: array<string, array<string, int>>, alerts: list<array<string, mixed>>}
+     */
+    public function operatorHealth(string $project, string $tenant, bool $legacy, array $accounts, int $staleSeconds = 900): array
+    {
+        if ($staleSeconds < 60 || $staleSeconds > 86400) {
+            throw new PaymentError('invalid_stale_threshold', 422);
+        }
+        $empty = ['pending' => 0, 'exhausted' => 0, 'stalled' => 0, 'oldestDueSeconds' => 0];
+        if ($accounts === []) {
+            return ['queues' => ['inbox' => $empty, 'outbox' => $empty, 'intents' => $empty], 'alerts' => []];
+        }
+        [$visible, $visibleArgs] = $this->visibility('i', $project, $tenant, $legacy, $accounts);
+        $t = $this->tables;
+        $queues = [
+            'inbox' => ['source' => "{$t['inbox']} q", 'pending' => "q.state<>'PROCESSED' AND q.account_alias = ANY(?::text[])", 'args' => ['{'.implode(',', $accounts).'}'], 'attempts' => 'q.attempts', 'due' => 'q.next_due', 'lease' => 'q.leased_until'],
+            'outbox' => ['source' => "{$t['outbox']} q JOIN {$t['intents']} i ON i.reference=q.intent_reference", 'pending' => "q.delivered_at IS NULL AND {$visible}", 'args' => $visibleArgs, 'attempts' => 'q.attempts', 'due' => 'q.next_due', 'lease' => 'q.leased_until'],
+            'intents' => ['source' => "{$t['reconciliation']} r JOIN {$t['intents']} i USING(reference)", 'pending' => "{$this->reconciliationPendingPredicate()} AND {$visible}", 'args' => $visibleArgs, 'attempts' => 'r.reconcile_attempts', 'due' => 'r.reconcile_due', 'lease' => 'r.reconcile_until'],
+        ];
+        $result = [];
+        $alerts = [];
+        foreach ($queues as $queue => $q) {
+            $row = $this->row("SELECT count(*) AS pending,count(*) FILTER(WHERE {$q['attempts']}>=8) AS exhausted,
+                count(*) FILTER(WHERE {$q['attempts']}<8 AND {$q['due']}<clock_timestamp()-(? * interval '1 second') AND ({$q['lease']} IS NULL OR {$q['lease']}<=clock_timestamp())) AS stalled,
+                COALESCE(floor(extract(epoch FROM clock_timestamp()-min({$q['due']}) FILTER(WHERE {$q['attempts']}<8)))::bigint,0) AS oldest_due_seconds
+                FROM {$q['source']} WHERE {$q['pending']}", [$staleSeconds, ...$q['args']]);
+            $result[$queue] = ['pending' => (int) $row['pending'], 'exhausted' => (int) $row['exhausted'], 'stalled' => (int) $row['stalled'], 'oldestDueSeconds' => max(0, (int) $row['oldest_due_seconds'])];
+            foreach (['exhausted', 'stalled'] as $condition) {
+                if ($result[$queue][$condition] > 0) {
+                    $alerts[] = ['queue' => $queue, 'condition' => $condition, 'count' => $result[$queue][$condition]];
+                }
+            }
+        }
+        return ['queues' => $result, 'alerts' => $alerts];
+    }
+
+    /**
+     * Disputes recorded for one payment (0.11): the local operation reference, its state and amount,
+     * never the provider's case identifier.
+     *
+     * @return list<array{operationReference: string, state: string, minor: int, currency: string}>
+     */
+    public function operatorDisputes(string $reference): array
+    {
+        $t = $this->tables;
+        $rows = $this->query("SELECT o.reference::text AS reference, o.data->>'dispute_state' AS state, x.minor, x.currency
+            FROM {$t['operations']} o
+            JOIN {$t['intents']} i ON i.reference=o.intent_reference
+            JOIN {$t['transactions']} x ON x.intent_reference=o.intent_reference AND x.account_identity=i.data->>'account_identity' AND x.remote_id=o.data->>'provider_id' AND x.kind='dispute_opened'
+            WHERE o.intent_reference=? AND o.kind='dispute' ORDER BY o.id", [$reference])->fetchAll(PDO::FETCH_ASSOC);
+        return array_values(array_map(static fn (array $row): array => ['operationReference' => (string) $row['reference'], 'state' => (string) $row['state'], 'minor' => (int) $row['minor'], 'currency' => (string) $row['currency']], $rows));
     }
 
     /**

@@ -6,6 +6,38 @@ romper la API, y aquí se dice cómo.
 
 ## [Sin publicar]
 
+### Añadido
+
+- **Salud acotada al operador**: `AdminController::health` → `OperatorConsole::health` →
+  `PostgresStore::operatorHealth`. Pendientes, agotados, estancados y antigüedad del más viejo por cola,
+  más las alertas como condiciones (sin comandos). Webhooks por las cuentas del operador; entregas al
+  producto y reconciliación por su pago, con la misma visibilidad que el listado. `metrics()` y
+  `alerts()` de consola no cambian y siguen contando toda la base.
+- **Filtros del listado** `createdFrom` / `createdTo` (segundos epoch, rango ≤ 366 días; si no,
+  `invalid_date_range`) y `attention=1` («requiere atención»). `PostgresStore::attentionPredicate()`
+  replica en SQL cada condición de las incidencias del detalle; una prueba de PostgreSQL exige que
+  ambos coincidan, condición por condición.
+- **Exportación CSV**: `AdminController::export` con los mismos filtros, hasta 10 000 filas
+  (`X-Export-Truncated`). `OrchestrationOperatorExport`: UTF-8 con BOM, fechas ISO-8601 en UTC y
+  celdas que una hoja de cálculo ejecutaría (`= + - @`, tabulador, retorno) neutralizadas con `'`. Sin
+  datos personales ni identificadores del proveedor. Se audita con `OperatorActionRecorded` (`export`).
+- **Resolución de compensación desde el back office**: `AdminController::compensation` →
+  `OperatorConsole::resolveCompensation` sobre `CompensationCoordinator::acknowledge`. El actor es el
+  id de auditoría del operador; la evidencia, su referencia (ticket); la clave queda atribuida
+  (`operator:<auditId>:<clave>`). No mueve dinero ni llama al proveedor. El detalle añade
+  `actions.compensate` (`forbidden`, `compensation_not_requested`, `compensation_completed`,
+  `compensation_unsupported`) y `compensationAcknowledgement`.
+- **Disputas en el detalle** (solo lectura): `disputes[]` (referencia local, estado, importe),
+  `disputedAmount` y `chargedBackAmount`. Nunca el id de caso del proveedor.
+- **Capacidades del operador** `monitor`, `export` y `compensate`, además de `read`, `refund` y
+  `recover`, y `Operator::has()` para las que no son de una cuenta concreta.
+
+### Cambiado
+
+- `OperatorConsole::__construct` acepta un quinto argumento opcional, `$compensationSupported`
+  (por defecto `false`). `PaymentRuntime::console()` lo deriva de que el producto implemente
+  `ManualCompensation`.
+
 ## [0.10.0-alpha.2] — 2026-11-26
 
 ### Cambiado

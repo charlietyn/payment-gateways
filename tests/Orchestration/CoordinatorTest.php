@@ -8,7 +8,7 @@ use PDO;
 use PHPUnit\Framework\TestCase;
 use Ronu\PaymentGateways\Contracts\Gateway;
 use Ronu\PaymentGateways\{CreatePayment, Money, NextAction, Payment, PaymentStatus};
-use Ronu\PaymentGateways\Orchestration\{Account, Actor, CanonicalJson, Coordinator, Operator, OperatorConsole, PaymentError, PostgresStore, Quote, RecoveryWorker, RefundCoordinator};
+use Ronu\PaymentGateways\Orchestration\{Account, Actor, CanonicalJson, Coordinator, Operator, OperatorConsole, OperatorExport, PaymentError, PostgresStore, Quote, RecoveryWorker, RefundCoordinator};
 use Ronu\PaymentGateways\Orchestration\Contracts\RefundEvidenceReader;
 use Ronu\PaymentGateways\Orchestration\ExternalRefundCoordinator;
 use Ronu\PaymentGateways\Orchestration\CompensationCoordinator;
@@ -1965,5 +1965,170 @@ final class CoordinatorTest extends TestCase
         } catch (PaymentError $error) {
             self::assertSame('recovery_disabled', $error->reason);
         }
+    }
+
+    public function test_health_counts_only_the_operators_tenant_and_accounts_and_needs_monitor(): void
+    {
+        $intent = $this->start();
+        $console = new OperatorConsole($this->store, $this->accounts, false, true);
+        $monitor = new Operator('invoices', 'tenant-a', 'u', ['a'], ['read', 'monitor']);
+        $this->db->exec("INSERT INTO inbox(account_identity,account_alias,event_id) VALUES ('id-a','a','evt-a'),('id-b','b','evt-b')");
+        $this->db->exec("INSERT INTO outbox(event_id,intent_reference,type,version,payload,attempts) VALUES ('".CanonicalJson::uuid()."','{$intent['reference']}','payment.captured',1,'{}',8)");
+        $health = $console->health($monitor);
+        self::assertSame(1, $health['queues']['inbox']['pending'], 'Only the webhooks of its own accounts.');
+        self::assertSame(1, $health['queues']['intents']['pending']);
+        self::assertSame([1, 1], [$health['queues']['outbox']['pending'], $health['queues']['outbox']['exhausted']]);
+        self::assertSame([['queue' => 'outbox', 'condition' => 'exhausted', 'count' => 1]], $health['alerts']);
+        foreach ([new Operator('invoices', 'tenant-b', 'u', ['a'], ['read', 'monitor']), new Operator('other', 'tenant-a', 'u', ['a'], ['read', 'monitor'])] as $outsider) {
+            $other = $console->health($outsider);
+            self::assertSame([0, 0], [$other['queues']['outbox']['pending'], $other['queues']['intents']['pending']], 'Another tenant never adds up.');
+        }
+        self::assertSame(0, $console->health(new Operator('invoices', 'tenant-a', 'u', ['b'], ['read', 'monitor']))['queues']['outbox']['pending']);
+        try {
+            $console->health(new Operator('invoices', 'tenant-a', 'u', ['a'], ['read']));
+            self::fail('Health without monitor.');
+        } catch (PaymentError $error) {
+            self::assertSame([403, 'forbidden'], [$error->httpStatus, $error->reason]);
+        }
+        self::assertStringNotContainsString('payments:run', (string) json_encode($health), 'Conditions, never commands to run.');
+    }
+
+    public function test_attention_filter_and_incidents_agree_on_every_condition(): void
+    {
+        $intent = $this->start();
+        $reference = $intent['reference'];
+        $console = new OperatorConsole($this->store, $this->accounts, false, true);
+        $operator = new Operator('invoices', 'tenant-a', 'u', ['a'], ['read']);
+        $agree = function (string $label, bool $expected) use ($console, $operator, $reference): void {
+            $incidents = $console->detail($operator, $reference)['incidents'];
+            $listed = $console->list($operator, ['attention' => true], 1, 25)['meta']['total'];
+            self::assertSame($expected, $incidents !== [], "{$label}: incidents");
+            self::assertSame($expected ? 1 : 0, $listed, "{$label}: attention filter");
+        };
+        $agree('baseline', false);
+        $snapshot = fn () => [
+            $this->db->query('SELECT data FROM intents')->fetchColumn(),
+            $this->db->query('SELECT reconcile_attempts FROM reconciliation')->fetchColumn(),
+        ];
+        [$data, $attempts] = $snapshot();
+        $restore = function () use ($data, $attempts): void {
+            $this->db->prepare('UPDATE intents SET data=?::jsonb')->execute([$data]);
+            $this->db->exec("UPDATE reconciliation SET reconcile_attempts={$attempts}");
+            $this->db->exec("UPDATE operations SET data=jsonb_set(data,'{state}','\"CONFIRMED\"') WHERE data->>'state' IN ('UNKNOWN','SENDING')");
+            $this->db->exec('DELETE FROM refunds');
+            $this->db->exec('DELETE FROM outbox');
+        };
+        $restore();
+        $agree('restored baseline', false);
+        $conditions = [
+            'operation_uncertain' => "UPDATE operations SET data=jsonb_set(data,'{state}','\"UNKNOWN\"')",
+            'refund_failed' => "INSERT INTO refunds(reference,intent_reference,request_key,remote_key,minor,currency,state) VALUES ('".CanonicalJson::uuid()."','{$reference}','k','".CanonicalJson::uuid()."',100,'ARS','FAILED')",
+            'refund_unresolved' => "INSERT INTO refunds(reference,intent_reference,request_key,remote_key,minor,currency,state) VALUES ('".CanonicalJson::uuid()."','{$reference}','k2','".CanonicalJson::uuid()."',100,'ARS','UNKNOWN')",
+            'product_notification_retrying' => "INSERT INTO outbox(event_id,intent_reference,type,version,payload,attempts) VALUES ('".CanonicalJson::uuid()."','{$reference}','payment.captured',1,'{}',1)",
+            'reconciliation_exhausted' => 'UPDATE reconciliation SET reconcile_attempts=8',
+            'fulfillment_compensation_requested' => "UPDATE intents SET data=jsonb_set(data,'{fulfillment}','\"compensation_requested\"')",
+            'fulfillment_rejected' => "UPDATE intents SET data=jsonb_set(data,'{fulfillment}','\"rejected\"')",
+            'dispute_open' => "UPDATE intents SET data=jsonb_set(data,'{disputed_minor}','\"100\"')",
+            'dispute_lost' => "UPDATE intents SET data=jsonb_set(data,'{charged_back_minor}','\"100\"')",
+        ];
+        foreach ($conditions as $label => $sql) {
+            $this->db->exec($sql);
+            $agree($label, true);
+            $restore();
+            $agree("{$label} undone", false);
+        }
+    }
+
+    public function test_export_needs_its_capability_keeps_visibility_and_filters_by_creation_time(): void
+    {
+        $this->remote = fn (CreatePayment $request) => $this->payment($request->reference, PaymentStatus::Captured);
+        $intent = $this->start();
+        $console = new OperatorConsole($this->store, $this->accounts, false, true);
+        try {
+            $console->export(new Operator('invoices', 'tenant-a', 'u', ['a'], ['read']), []);
+            self::fail('Export with read only.');
+        } catch (PaymentError $error) {
+            self::assertSame('forbidden', $error->reason);
+        }
+        $exporter = new Operator('invoices', 'tenant-a', 'u', ['a'], ['read', 'export']);
+        $all = $console->export($exporter, []);
+        self::assertFalse($all['truncated']);
+        self::assertCount(1, $all['rows']);
+        self::assertSame([$intent['reference'], '120.00', '120.00', '0.00'], [$all['rows'][0]['reference'], $all['rows'][0]['amount'], $all['rows'][0]['capturedAmount'], $all['rows'][0]['refundedAmount']]);
+        self::assertSame([], $console->export(new Operator('invoices', 'tenant-b', 'u', ['a'], ['read', 'export']), [])['rows']);
+        self::assertSame([], $console->export($exporter, ['account' => 'b'])['rows']);
+        $created = (int) $this->db->query("SELECT (data->>'created_at')::bigint FROM operations WHERE kind='create'")->fetchColumn();
+        self::assertSame(1, $console->list($exporter, ['createdFrom' => $created, 'createdTo' => $created], 1, 25)['meta']['total']);
+        self::assertSame(0, $console->list($exporter, ['createdFrom' => $created + 1], 1, 25)['meta']['total']);
+        self::assertSame(0, $console->list($exporter, ['createdTo' => $created - 1], 1, 25)['meta']['total']);
+        self::assertStringContainsString($intent['reference'], OperatorExport::csv($all['rows']));
+    }
+
+    public function test_operator_resolves_a_requested_compensation_with_evidence_once_and_attributed(): void
+    {
+        $this->remote = fn (CreatePayment $request) => $this->payment($request->reference, PaymentStatus::Captured);
+        $payment = $this->start();
+        $reference = $payment['reference'];
+        $product = new class () implements \Ronu\PaymentGateways\Orchestration\Contracts\ManualCompensation {
+            public array $receipts = [];
+            public function acknowledgeCompensation(string $receiptId, string $subject, array $acknowledgement): void
+            {
+                $this->receipts[$receiptId] = $acknowledgement;
+            }
+        };
+        $compensations = new CompensationCoordinator($this->store, $product);
+        $console = new OperatorConsole($this->store, $this->accounts, false, true, true);
+        $operator = new Operator('invoices', 'tenant-a', 'user-1', ['a'], ['read', 'compensate']);
+        self::assertSame(['available' => false, 'reason' => 'compensation_not_requested'], $console->detail($operator, $reference)['actions']['compensate']);
+        $this->store->finishFulfillment($reference, 'compensation_required');
+        $this->store->finishFulfillment($reference, 'compensation_requested');
+        self::assertSame(['available' => true, 'reason' => null], $console->detail($operator, $reference)['actions']['compensate']);
+        self::assertSame('compensation_unsupported', (new OperatorConsole($this->store, $this->accounts, false, true, false))->detail($operator, $reference)['actions']['compensate']['reason']);
+        self::assertSame('forbidden', $console->detail(new Operator('invoices', 'tenant-a', 'r', ['a'], ['read']), $reference)['actions']['compensate']['reason']);
+        foreach ([new Operator('invoices', 'tenant-a', 'r', ['a'], ['read']), new Operator('invoices', 'tenant-b', 'x', ['a'], ['read', 'compensate'])] as $denied) {
+            try {
+                $console->resolveCompensation($denied, $reference, 'TICKET-1', 'k-1', $compensations);
+                self::fail('Compensation resolved without authorization.');
+            } catch (PaymentError $error) {
+                self::assertContains($error->reason, ['forbidden', 'not_found']);
+            }
+        }
+        $first = $console->resolveCompensation($operator, $reference, 'TICKET-1', 'k-1', $compensations);
+        self::assertSame(['completed', 200], [$first['compensationState'], $first['httpStatus']]);
+        self::assertSame($first, $console->resolveCompensation($operator, $reference, 'TICKET-1', 'k-1', $compensations), 'Same key, same receipt.');
+        self::assertCount(1, $product->receipts);
+        $ack = array_values($product->receipts)[0];
+        self::assertSame([$operator->auditId(), 'TICKET-1', 'operator:'.$operator->auditId().':k-1'], [$ack['actor'], $ack['evidence'], $ack['requestKey']]);
+        try {
+            $console->resolveCompensation($operator, $reference, 'TICKET-2', 'k-2', $compensations);
+            self::fail('A second resolution replaced the first.');
+        } catch (PaymentError $error) {
+            self::assertSame([409, 'compensation_acknowledgement_conflict'], [$error->httpStatus, $error->reason]);
+        }
+        $detail = $console->detail($operator, $reference);
+        self::assertSame('compensation_completed', $detail['actions']['compensate']['reason']);
+        self::assertSame('TICKET-1', $detail['compensationAcknowledgement']['evidence']);
+        self::assertSame('0', $this->store->intent($reference)['refunded_minor'], 'Resolving moves no money.');
+        try {
+            $console->resolveCompensation($operator, $reference, 'TICKET-1', 'bad key!', $compensations);
+            self::fail('Malformed key accepted.');
+        } catch (PaymentError $error) {
+            self::assertSame('invalid_idempotency_key', $error->reason);
+        }
+    }
+
+    public function test_detail_lists_recorded_disputes_without_the_provider_case_id(): void
+    {
+        $this->remote = fn (CreatePayment $r) => $this->payment($r->reference, PaymentStatus::Captured);
+        $payment = $this->start();
+        $reader = $this->createMock(DisputeEvidenceReader::class);
+        $reader->method('read')->willReturn(new DisputeEvidence('case-secret-77', 'ORD-test', new Money(4000, 'ARS'), 'opened'));
+        self::assertTrue((new DisputeCoordinator($this->store, $this->accounts, $reader))->observe($payment['reference'], 'case-secret-77'));
+        $detail = (new OperatorConsole($this->store, $this->accounts, false, true))->detail(new Operator('invoices', 'tenant-a', 'u', ['a'], ['read']), $payment['reference']);
+        self::assertCount(1, $detail['disputes']);
+        self::assertSame(['opened', '40.00', 'ARS'], [$detail['disputes'][0]['state'], $detail['disputes'][0]['amount'], $detail['disputes'][0]['currency']]);
+        self::assertSame(['40.00', '0.00'], [$detail['disputedAmount'], $detail['chargedBackAmount']]);
+        self::assertStringNotContainsString('case-secret-77', (string) json_encode($detail));
+        self::assertContains('dispute_open', array_column($detail['incidents'], 'condition'));
     }
 }

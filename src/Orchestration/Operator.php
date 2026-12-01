@@ -18,8 +18,13 @@ namespace Ronu\PaymentGateways\Orchestration;
  */
 final readonly class Operator
 {
-    /** read: list and detail. refund: operator refunds. recover: bring a pending reconciliation forward. */
-    public const CAPABILITIES = ['read', 'refund', 'recover'];
+    /**
+     * read: list and detail. refund: operator refunds. recover: bring a pending reconciliation forward.
+     * monitor: the queue health scoped to the operator (0.11). export: the filtered list as CSV, a bulk
+     * read kept apart from reading one payment (0.11). compensate: record the business resolution of a
+     * requested compensation, with evidence (0.11).
+     */
+    public const CAPABILITIES = ['read', 'refund', 'recover', 'monitor', 'export', 'compensate'];
 
     /**
      * @param list<string> $accounts
@@ -57,6 +62,12 @@ final readonly class Operator
     public function can(string $capability, string $account): bool
     {
         return in_array($capability, $this->capabilities, true) && in_array($account, $this->accounts, true);
+    }
+
+    /** A capability that is not about one account (health, export): granted, with at least one account. */
+    public function has(string $capability): bool
+    {
+        return in_array($capability, $this->capabilities, true) && $this->accounts !== [];
     }
 
     public function require(string $capability, string $account): void

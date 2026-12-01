@@ -159,6 +159,20 @@ petición; no depende de ningún middleware que pueda estar apagado.
 - No hay CRUD sobre inbox/outbox, edición del estado financiero ni comandos de consola por HTTP.
 - `Events\OperatorActionRecorded` se despacha tras el commit para la auditoría.
 
+### Back office 0.11
+
+- `GET health`: salud de las colas **acotada al operador** (capacidad `monitor`). Las entregas al
+  producto y la reconciliación se cuentan por pago visible; los webhooks, que aún no tienen pago, por
+  las cuentas del operador. Devuelve condiciones (`exhausted`, `stalled`), no comandos.
+- Listado y exportación: `createdFrom`/`createdTo` (epoch, ≤ 366 días) y `attention=1`, que es el
+  mismo conjunto de condiciones que las incidencias del detalle.
+- `GET payments/export`: CSV (capacidad `export`), hasta 10 000 filas, BOM, ISO-8601 UTC y
+  protección contra fórmulas.
+- `POST payments/{reference}/compensation` `{evidence}` + `Idempotency-Key` (capacidad
+  `compensate`): registra la resolución de una compensación **solicitada**. No mueve dinero; la
+  misma clave devuelve el mismo recibo y otra clave responde 409.
+- El detalle trae `disputes[]`, `disputedAmount`, `chargedBackAmount` y `actions.compensate`.
+
 `payments:setup` (0.10) se detiene con `account_api_env_conflict:<cuenta>` /
 `account_environment_env_conflict:<cuenta>` si una variable `PAYMENTS_<CUENTA>_API|ENVIRONMENT`
 contradice la identidad configurada, y con `frontend_env_conflict:<canónica>/<mapeada>` si el

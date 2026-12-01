@@ -9,8 +9,12 @@ use Ronu\PaymentGateways\Orchestration\Contracts\AccountResolver;
 
 /**
  * Read side of the back office (0.10.0): list, detail, incidents and the actions that are EFFECTIVELY
- * available for one payment. It never calls a provider and never writes; the writes it advertises are
- * RefundCoordinator::requestAsOperator and requestReconciliation.
+ * available for one payment. It never calls a provider. The writes it advertises are
+ * RefundCoordinator::requestAsOperator, requestReconciliation and (0.11) resolveCompensation, which
+ * only records the operator's evidence through CompensationCoordinator: no money moves.
+ *
+ * 0.11 adds the queue health scoped to the operator, the CSV export of the filtered list, the
+ * «needs attention» filter and the disputes recorded for a payment (read only).
  *
  * Three states are reported separately because they mean different things to an operator:
  * financial (what the provider says about the money), fulfillment (what the product delivered) and
@@ -22,7 +26,14 @@ final class OperatorConsole
     public const FINANCIAL_STATES = ['created', 'requires_action', 'processing', 'approved', 'authorized', 'captured', 'partially_refunded', 'refunded', 'canceled', 'failed', 'disputed', 'unknown'];
     public const FULFILLMENT_STATES = ['pending', 'delivered', 'rejected', 'compensation_required', 'compensation_requested', 'compensated', 'compensation_failed'];
 
-    public function __construct(private PostgresStore $store, private AccountResolver $accounts, private bool $refundsAccepted, private bool $recoveryEnabled)
+    /** Rows a CSV export may hold; a larger one is cut and says so. */
+    public const EXPORT_LIMIT = 10000;
+
+    /**
+     * @param bool $compensationSupported whether the product implements ManualCompensation (0.11); an
+     *                                    operator cannot resolve what the product cannot acknowledge
+     */
+    public function __construct(private PostgresStore $store, private AccountResolver $accounts, private bool $refundsAccepted, private bool $recoveryEnabled, private bool $compensationSupported = false)
     {
     }
 
@@ -44,6 +55,63 @@ final class OperatorConsole
             'data' => array_map(fn (array $intent): array => $this->summary($intent), $result['items']),
             'meta' => ['page' => $page, 'perPage' => $perPage, 'total' => $result['total']],
         ];
+    }
+
+    /**
+     * The filtered list for a CSV export (0.11): same visibility and filters as list(), at most
+     * EXPORT_LIMIT rows. A bulk read is its own capability.
+     *
+     * @param array<string, mixed> $filters
+     * @return array{rows: list<array<string, mixed>>, truncated: bool}
+     */
+    public function export(Operator $operator, array $filters): array
+    {
+        if (!$operator->has('export')) {
+            throw new PaymentError('forbidden', 403);
+        }
+        if (isset($filters['account']) && !in_array($filters['account'], $operator->accounts, true)) {
+            return ['rows' => [], 'truncated' => false];
+        }
+        $result = $this->store->operatorIntentsForExport($operator->project, $operator->tenant, $operator->legacyHistory, $operator->accounts, $filters, self::EXPORT_LIMIT);
+        return [
+            'rows' => array_map(fn (array $intent): array => $this->summary($intent) + [
+                'capturedAmount' => (new Money((int) $intent['captured_minor'], $intent['currency']))->toDecimal(),
+                'refundedAmount' => (new Money((int) $intent['refunded_minor'], $intent['currency']))->toDecimal(),
+            ], $result['items']),
+            'truncated' => $result['truncated'],
+        ];
+    }
+
+    /**
+     * Queue health limited to this operator's project, tenant and accounts (0.11). Conditions only:
+     * the console command that resolves each one is the panel's to show, never an HTTP action.
+     *
+     * @return array<string, mixed>
+     */
+    public function health(Operator $operator): array
+    {
+        if (!$operator->has('monitor')) {
+            throw new PaymentError('forbidden', 403);
+        }
+        return $this->store->operatorHealth($operator->project, $operator->tenant, $operator->legacyHistory, $operator->accounts) + ['staleSeconds' => 900, 'readAt' => time()];
+    }
+
+    /**
+     * Records the business resolution of a REQUESTED compensation (0.11) through CompensationCoordinator:
+     * the actor is the operator's audit id (nobody types it), the evidence is the operator's reference
+     * (a ticket), the key is attributed. No provider call and no refund: the money was the product's.
+     *
+     * @return array<string, mixed>
+     */
+    public function resolveCompensation(Operator $operator, string $reference, string $evidence, string $key, CompensationCoordinator $compensations): array
+    {
+        $intent = $this->visible($operator, $reference);
+        $operator->require('compensate', $intent['account_alias']);
+        if (!preg_match('/^[A-Za-z0-9_.:-]{1,86}$/D', $key)) {
+            throw new PaymentError('invalid_idempotency_key', 422);
+        }
+        $result = $compensations->acknowledge($reference, $operator->auditId(), $evidence, 'operator:'.$operator->auditId().':'.$key);
+        return ['reference' => $reference] + $result + ['httpStatus' => 200];
     }
 
     /** @return array<string, mixed> */
@@ -71,6 +139,17 @@ final class OperatorConsole
             'reconciliation' => $timeline['reconciliation'],
             'incidents' => $this->incidents($intent, $timeline),
             'actions' => $this->actions($operator, $intent),
+            // 0.11: disputes recorded for this payment, read only. The provider's case id is not shown.
+            'disputes' => array_map(static fn (array $dispute): array => [
+                'operationReference' => $dispute['operationReference'], 'state' => $dispute['state'],
+                'amount' => (new Money($dispute['minor'], $dispute['currency']))->toDecimal(), 'currency' => $dispute['currency'],
+            ], $this->store->operatorDisputes($reference)),
+            'disputedAmount' => (new Money((int) ($intent['disputed_minor'] ?? 0), $intent['currency']))->toDecimal(),
+            'chargedBackAmount' => (new Money((int) ($intent['charged_back_minor'] ?? 0), $intent['currency']))->toDecimal(),
+            'compensationAcknowledgement' => isset($intent['compensation_ack']) ? [
+                'evidence' => $intent['compensation_ack']['evidence'] ?? null,
+                'acknowledgedAt' => $intent['compensation_acknowledged_at'] ?? null,
+            ] : null,
         ];
     }
 
@@ -199,6 +278,14 @@ final class OperatorConsole
             default => null,
         }];
         $reconcile['available'] = $reconcile['reason'] === null;
-        return ['refund' => $refund, 'reconcile' => $reconcile];
+        $compensate = ['available' => false, 'reason' => match (true) {
+            !$operator->can('compensate', $intent['account_alias']) => 'forbidden',
+            ($intent['compensation'] ?? null) === 'completed' => 'compensation_completed',
+            $intent['fulfillment'] !== 'compensation_requested' => 'compensation_not_requested',
+            !$this->compensationSupported => 'compensation_unsupported',
+            default => null,
+        }];
+        $compensate['available'] = $compensate['reason'] === null;
+        return ['refund' => $refund, 'reconcile' => $reconcile, 'compensate' => $compensate];
     }
 }

@@ -116,7 +116,13 @@ final class PaymentRuntime
 
     public function console(): \Ronu\PaymentGateways\Orchestration\OperatorConsole
     {
-        return new \Ronu\PaymentGateways\Orchestration\OperatorConsole($this->store(), $this->accounts(), ($this->configuration['refunds_enabled'] ?? false) === true, ($this->configuration['recovery_enabled'] ?? false) === true);
+        // An operator can only resolve a compensation the product can acknowledge (ManualCompensation).
+        try {
+            $compensable = $this->adapter() instanceof \Ronu\PaymentGateways\Orchestration\Contracts\ManualCompensation;
+        } catch (\Throwable) {
+            $compensable = false;
+        }
+        return new \Ronu\PaymentGateways\Orchestration\OperatorConsole($this->store(), $this->accounts(), ($this->configuration['refunds_enabled'] ?? false) === true, ($this->configuration['recovery_enabled'] ?? false) === true, $compensable);
     }
 
     /** Dispatches after the work committed; a listener failure never changes the answer. */
