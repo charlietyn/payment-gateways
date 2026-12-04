@@ -263,6 +263,12 @@ final class Coordinator
                     $this->store->recordEvent(CanonicalJson::uuid(), 'payment.captured', ['version' => 1, 'reference' => $current['reference'], 'subject' => $current['subject'], 'minor' => $current['amount_minor'], 'currency' => $current['currency']]);
                 }
             }
+            // 0.11.0: ended without money. Once per transition, so a product can release what it holds
+            // (Contracts\ReleasesUnpaidSubjects); a product that does not implement it is not called.
+            if (in_array($payment->status, [PaymentStatus::Failed, PaymentStatus::Canceled], true) && $current['captured_minor'] === '0'
+                && !in_array($observed['state'], ['failed', 'canceled'], true)) {
+                $this->store->recordEvent(CanonicalJson::uuid(), 'payment.failed', ['version' => 1, 'reference' => $current['reference'], 'subject' => $current['subject'], 'minor' => $current['amount_minor'], 'currency' => $current['currency'], 'state' => $current['state']]);
+            }
             if (!$this->store->saveIntent($current, $observed['version'])) {
                 throw new PaymentError('concurrent_observation', 409);
             }

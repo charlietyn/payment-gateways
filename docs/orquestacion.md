@@ -73,11 +73,38 @@ Requieren un `FinancialEventConsumer`. Sin él, el outbox los retiene con reinte
 consumidor debe deduplicar por ID de evento estable y usar `observationVersion`, porque la entrega
 concurrente puede reordenarlos. Los payloads no llevan IDs del proveedor ni cuerpos crudos.
 
+### `payment.failed` (0.11.0)
+
+Cuando un pago **sin cobrar** pasa a `failed` o `canceled`, el coordinador emite una vez `payment.failed`
+(`{version, reference, subject, minor, currency, state}`). Es **opcional para el producto**: el worker solo
+se lo entrega a un adaptador que implemente `Contracts\ReleasesUnpaidSubjects::release()`; para el resto se
+da por entregado sin hacer nada (no hay alerta ni reintento). Sirve para soltar en el acto lo que el
+producto retiene mientras el pago está abierto (stock, una plaza, el cupo de un local), en vez de esperar a
+que caduque.
+
+No garantiza que no llegue dinero después: con un checkout alojado (Mercado Pago Checkout Pro) el comprador
+puede reintentar en la misma página tras un rechazo. Ese cobro tardío se entrega igual; el producto que ya
+soltó lo retenido responde `deliver() → false` y el pago se compensa por el camino de siempre.
+
 ## Workers y cola de recuperación
 
 - `RecoveryWorker` reconcilia los pagos y refunds pendientes. Cada observación se hace fuera de
   transacción; `PREPARED` nunca se envía desde el worker.
 - Un elemento se agota tras **ocho** intentos fallidos y se queda donde está: no se mueve ni se borra.
+- **Pagos que siguen pendientes (0.11.0).** Si el proveedor contesta «sigue pendiente» (checkout
+  abandonado, ticket sin pagar), la siguiente observación llega tras **una décima parte de la edad del
+  pago**, entre 30 s y 1 h. Pasado el horizonte (`payments.pending_horizon_seconds`, por defecto 7 días;
+  `PostgresStore::PENDING_HORIZON_SECONDS`) el pago queda **aparcado** (`reconcile_due =
+  PostgresStore::PARKED_DUE`): no se vuelve a consultar, no cuenta como pendiente en `metrics()`,
+  `queueStatus()` ni en la salud del back office, y no es una alerta. Si el dinero llega tarde, el webhook
+  lo procesa igual (el inbox no depende de la reconciliación); «Reconciliar» desde el back office
+  (`requestReconciliation`) lo observa una vez más. Antes de 0.11.0 cada pago pendiente se consultaba cada
+  30 s para siempre.
+- **El worker tiene que correr siempre.** El webhook solo se guarda (inbox); procesarlo, entregar el pago al
+  producto y conciliar lo hace `payments:run work`, que el `PaymentServiceProvider` programa cada minuto.
+  En local, `schedule:work`; en un servidor, el cron `* * * * * php artisan schedule:run`. Tras cambiar el
+  código o el `.env`, reinicia los procesos de larga vida (`schedule:work`, `queue:work`): cargan la
+  aplicación una vez y no ven los cambios.
 
 ## Fallos que no se lanzan
 
@@ -90,9 +117,13 @@ esperar. El precio es que el manejador de excepciones de la aplicación no se en
 | `checkout` | El checkout se envió y el resultado es incierto                      | `202`, `operationState: UNKNOWN`         |
 | `refund`   | El refund se envió y el resultado es incierto                        | `202`, `operationState: UNKNOWN`         |
 | `request`  | Una acción HTTP falló de forma inesperada (base, adaptador, proveedor) | `503`, `error: payment_unavailable`    |
+| `inbox`    | El worker no pudo procesar un webhook recibido (0.11.0)               | nadie: se reintenta                      |
+| `outbox`   | El worker no pudo entregar un evento al producto (0.11.0)             | nadie: se reintenta                      |
+| `reconcile`| Una reconciliación no pudo observar o aplicar el estado (0.11.0)      | nadie: se reintenta con espera           |
 
 - `Contracts\FailureReporter::report($stage, $error, $context)` es el puerto. `$context` lleva sólo
-  identificadores: `operation`, `intent`, `account` o `route`.
+  identificadores: `operation`, `intent`, `account`, `route`; en el worker, `inbox`, `resource`, `event`,
+  `type`. Antes de 0.11.0 los fallos del worker no dejaban rastro: un webhook quedaba `FAILED` sin motivo.
 - Se llama después de confirmar el estado en la base y una sola vez por envío: repetir la petición con
   la misma clave responde desde el almacenamiento y no vuelve a reportar.
 - Un reporter que lanza se ignora.
@@ -101,8 +132,9 @@ En Laravel no hay que configurar nada. `PaymentRuntime` usa `Laravel\FailureRepo
 
 1. escribe `payments: {stage} failed ({exception})` en el log de la aplicación (canal
    `payment-gateways.log_channel` si está definido), con la clase de la excepción, archivo y línea, y
-   los campos de `GatewayException` (`retryable`, `status`, `provider_code`). Nunca el mensaje de una
-   excepción ajena;
+   los campos de `GatewayException` (`retryable`, `status`, `provider_code`) y, si es un `PaymentError`,
+   su código público (`reason`, p. ej. `remote_resource_missing`). Nunca el mensaje de una excepción
+   ajena;
 2. despacha `Laravel\Events\PaymentFailureReported`.
 
 Para que el fallo llegue al manejador de excepciones de la aplicación (Sentry, tabla de errores…):
@@ -116,8 +148,8 @@ Event::listen(PaymentFailureReported::class, fn (PaymentFailureReported $event) 
 Además, las llamadas al proveedor se registran una por línea (`payment-gateways: {gateway} {method}
 {path} …`), sin cabeceras ni cuerpos.
 
-Fuera de Laravel, pasa tu propio `FailureReporter` como último argumento de `Coordinator` y
-`RefundCoordinator`.
+Fuera de Laravel, pasa tu propio `FailureReporter` como último argumento de `Coordinator`,
+`RefundCoordinator` y `RecoveryWorker` (`failures:`).
 
 ## Operación (Laravel)
 

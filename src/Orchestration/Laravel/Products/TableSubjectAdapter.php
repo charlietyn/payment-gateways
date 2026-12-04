@@ -70,7 +70,64 @@ final class TableSubjectAdapter implements ProductAdapter, ManualCompensation
                 }
             }
         }
+        if ($problems === [] && $configuration->statusResolver !== null) {
+            // Every declared code must resolve: a missing master row would otherwise write a wrong status.
+            try {
+                foreach ($configuration->statusCodes() as $code) {
+                    $this->storedStatus($code);
+                }
+            } catch (\Throwable $error) {
+                $problems[] = $error instanceof PaymentError && str_starts_with($error->reason, 'status_unresolved:')
+                    ? 'status code '.substr($error->reason, 18).' is not resolved by '.$configuration->statusResolver
+                    : 'status.resolver '.$configuration->statusResolver.' failed ('.$error::class.')';
+            }
+        }
         return $problems === [] ? true : $this->notReady($problems);
+    }
+
+    /** @var array<string, string> code → stored value (0.11.0, status.resolver) */
+    private array $storedStatuses = [];
+
+    /** The column value for a logical status code: the code itself, or what status.resolver says. */
+    private function storedStatus(string $code): string
+    {
+        $resolverClass = $this->configuration()->statusResolver;
+        if ($resolverClass === null) {
+            return $code;
+        }
+        if (!isset($this->storedStatuses[$code])) {
+            $resolver = $this->container->make($resolverClass);
+            if (!$resolver instanceof StatusResolver) {
+                throw new PaymentError('adapter_not_ready', 503);
+            }
+            $stored = $resolver->stored($code);
+            if ($stored === null || $stored === '') {
+                throw new PaymentError('status_unresolved:'.$code, 503);
+            }
+            $this->storedStatuses[$code] = (string) $stored;
+        }
+        return $this->storedStatuses[$code];
+    }
+
+    /**
+     * The logical code of the row's status, or '' when it is none of the declared codes (a status the
+     * product set on its own: cancelled, archived…).
+     *
+     * @param array<string, mixed> $row
+     */
+    private function statusCode(array $row): string
+    {
+        $c = $this->configuration();
+        $value = (string) ($row[$c->statusColumn] ?? '');
+        if ($c->statusResolver === null) {
+            return $value;
+        }
+        foreach ($c->statusCodes() as $code) {
+            if ($this->storedStatus($code) === $value) {
+                return $code;
+            }
+        }
+        return '';
     }
 
     public function actor(Request $request): Actor
@@ -124,7 +181,7 @@ final class TableSubjectAdapter implements ProductAdapter, ManualCompensation
             }
             $reason = $this->deliveryRefusal($row, $payment);
             if ($reason === null) {
-                $changes = [$c->statusColumn => $c->paid];
+                $changes = [$c->statusColumn => $this->storedStatus($c->paid)];
                 if ($c->paidAtColumn !== null) {
                     $changes[$c->paidAtColumn] = self::now();
                 }
@@ -218,7 +275,7 @@ final class TableSubjectAdapter implements ProductAdapter, ManualCompensation
     private function project(array $row, string $type, array $payload, bool $full): void
     {
         $c = $this->configuration();
-        $current = (string) ($row[$c->statusColumn] ?? '');
+        $current = $this->statusCode($row);
         if (!in_array($current, array_filter([$c->paid, $c->refunded, $c->partiallyRefunded, $c->disputed]), true)) {
             return;
         }
@@ -229,7 +286,7 @@ final class TableSubjectAdapter implements ProductAdapter, ManualCompensation
             default => null,
         };
         if ($next !== null && $next !== $current) {
-            $this->rows()->where($c->reference, $row[$c->reference])->update([$c->statusColumn => $next]);
+            $this->rows()->where($c->reference, $row[$c->reference])->update([$c->statusColumn => $this->storedStatus($next)]);
         }
     }
 
@@ -244,7 +301,7 @@ final class TableSubjectAdapter implements ProductAdapter, ManualCompensation
         $c = $this->configuration();
         $amount = $this->amount($row);
         return match (true) {
-            ($row[$c->statusColumn] ?? null) === $c->paid => 'already_paid',
+            $this->statusCode($row) === $c->paid => 'already_paid',
             !$this->payable($row) => 'not_payable',
             (string) $amount->minor !== (string) ($payment['minor'] ?? '') || $amount->currency !== ($payment['currency'] ?? '') => 'amount_changed',
             !$c->acceptLateDelivery && $this->expiresAt($row) <= time() => 'expired',
@@ -256,7 +313,7 @@ final class TableSubjectAdapter implements ProductAdapter, ManualCompensation
     private function payable(array $row): bool
     {
         $c = $this->configuration();
-        return in_array((string) ($row[$c->statusColumn] ?? ''), $c->payable, true)
+        return in_array($this->statusCode($row), $c->payable, true)
             && ($c->deliverableColumn === null || (bool) ($row[$c->deliverableColumn] ?? false));
     }
 

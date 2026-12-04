@@ -57,6 +57,39 @@ demás (dar acceso, enviar un correo, preparar un envío) lo hacen **listeners d
 Si algo está mal, `ready()` devuelve `false`, registra **todos** los problemas en el log y la API responde
 `adapter_not_ready` (503), nunca un 500.
 
+### 1.0 Estados en una tabla maestra (`status.resolver`, 0.11.0)
+
+Si la columna de estado no guarda el estado sino una referencia a él (`status_id` → `masters.statuses.id`),
+la configuración **sigue declarando códigos lógicos** y una clase del proyecto dice qué valor de la columna
+corresponde a cada uno:
+
+```php
+'status' => [
+    'column' => 'status_id',
+    'payable' => ['PENDING_PAYMENT'],
+    'paid' => 'PAID',
+    'refunded' => 'REFUNDED',
+    'resolver' => \App\Payments\EnrollmentStatuses::class,   // implements Products\StatusResolver
+],
+```
+
+```php
+final class EnrollmentStatuses implements \Ronu\PaymentGateways\Orchestration\Laravel\Products\StatusResolver
+{
+    public function stored(string $code): string|int|null
+    {
+        // Como el proyecto organice sus maestros. Con dbig: App\Support\MasterCatalog::find(...)
+        return MasterCatalog::find(MasterCatalog::STATUSES, 'academy.enrollments', $code);
+    }
+}
+```
+
+El adaptador escribe el valor resuelto, lee el de la fila de vuelta a su código (un valor que no es ninguno
+de los declarados es un estado que el producto puso por su cuenta y se respeta) y resuelve cada código una
+vez. `ready()` comprueba que **todos** los códigos declarados existen: un maestro que falta deja el adaptador
+no listo en vez de escribir un estado equivocado. La librería no sabe cómo organiza el proyecto sus
+maestros; eso es del proyecto (o de su generador).
+
 ### 1.1 Quién paga: el actor y las estrategias
 
 El **actor** es la **aplicación cliente** autenticada (el BFF del frontend, una app móvil, un TPV), no la persona.
@@ -130,9 +163,18 @@ cuota).
 
 ## 2. Adaptador propio
 
-Cuando el negocio no es "cobrar una fila" (retener plazas con capacidad compartida, estados en una tabla de
-estados, cotizaciones complejas), el proyecto escribe una clase que implementa `ProductAdapter` (y
+Cuando el negocio no es "cobrar una fila" (retener plazas con capacidad compartida, crear otras filas al
+cobrar, cotizaciones complejas; los estados en una tabla maestra ya no son motivo: §1.0), el proyecto escribe una clase que implementa `ProductAdapter` (y
 `ManualCompensation` si registra resoluciones del operador) y la declara en `payments.adapter`. Debe cumplir el
 mismo contrato: precio y dueño autoritativos en `resolve`, entrega deduplicada por `eventId` con su decisión
 (también `false`), compensación que nunca asume el reembolso, y consumo de eventos que ignora observaciones
 viejas. Si quiere reintentos o sujetos compartidos, lo declara en su `Quote` (`retryable`, `shared`).
+
+### 2.1 Soltar lo retenido cuando el pago falla (`ReleasesUnpaidSubjects`, 0.11.0)
+
+Un adaptador que retiene algo mientras el pago está abierto (una plaza, el cupo de un local, stock) puede
+implementar además `Contracts\ReleasesUnpaidSubjects`. El worker le llama `release($eventId, $subject,
+$payload)` cuando el pago termina **sin dinero** (`failed`, `canceled`; evento `payment.failed`). Debe ser
+idempotente por `eventId`. Sin esta interfaz no se le llama y lo retenido caduca como siempre. Si después
+llega igualmente un cobro (el comprador reintentó en la página del proveedor), `deliver()` debe responder
+`false` y el pago se compensa.

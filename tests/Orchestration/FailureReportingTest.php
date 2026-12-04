@@ -71,7 +71,7 @@ final class FailureReportingTest extends TestCase
         self::assertCount(1, $this->lines);
         self::assertSame('error', $this->lines[0]['level']);
         self::assertSame(
-            ['operation' => 'op-1', 'intent' => 'in-1', 'account' => 'mp-ar', 'stage' => 'checkout', 'exception' => GatewayException::class, 'retryable' => true, 'status' => null, 'provider_code' => null],
+            ['operation' => 'op-1', 'intent' => 'in-1', 'account' => 'mp-ar', 'stage' => 'checkout', 'exception' => GatewayException::class, 'reason' => null, 'retryable' => true, 'status' => null, 'provider_code' => null],
             array_diff_key($this->lines[0]['context'], ['at' => true])
         );
         self::assertCount(1, $seen);
@@ -85,6 +85,16 @@ final class FailureReportingTest extends TestCase
         self::assertStringNotContainsString('hunter2', json_encode($this->lines, JSON_THROW_ON_ERROR));
         self::assertSame(\RuntimeException::class, $this->lines[0]['context']['exception']);
         self::assertSame('FailureReportingTest.php', strtok($this->lines[0]['context']['at'], ':'));
+    }
+
+    public function test_a_worker_failure_logs_its_stage_and_public_reason(): void
+    {
+        // RecoveryWorker (0.11.0) reports every deferred inbox/outbox/reconciliation item this way.
+        (new FailureReporting($this->logger()))->report(FailureReporter::INBOX, new \Ronu\PaymentGateways\Orchestration\PaymentError('remote_resource_missing', 503), ['inbox' => '7', 'account' => 'mp-ar', 'resource' => '81211215585715']);
+
+        self::assertSame('inbox', $this->lines[0]['context']['stage']);
+        self::assertSame('remote_resource_missing', $this->lines[0]['context']['reason']);
+        self::assertSame(['inbox' => '7', 'account' => 'mp-ar', 'resource' => '81211215585715'], array_intersect_key($this->lines[0]['context'], ['inbox' => 1, 'account' => 1, 'resource' => 1]));
     }
 
     public function test_a_failing_logger_or_listener_cannot_escape(): void
