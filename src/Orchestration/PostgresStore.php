@@ -16,7 +16,7 @@ final class PostgresStore implements PaymentStore
     private array $tables;
 
     /**
-     * 0.11.0 — how long a payment the provider still reports as pending keeps being reconciled.
+     * 0.12.0 — how long a payment the provider still reports as pending keeps being reconciled.
      * Long enough for offline methods (a cash ticket can be paid days later); past it the payment is
      * PARKED: no more polling, not pending, not an alert. A late payment still arrives by webhook (the
      * inbox does not depend on reconciliation), and requestReconciliation() observes it once more.
@@ -453,7 +453,7 @@ final class PostgresStore implements PaymentStore
             throw new PaymentError('unsupported_event', 503);
         }
         $keys = ['version','reference','subject','minor','currency'];
-        // payment.captured and payment.failed (0.11.0) are payment transitions; the others name an operation.
+        // payment.captured and payment.failed (0.12.0) are payment transitions; the others name an operation.
         $transition = in_array($type, ['payment.captured', 'payment.failed'], true);
         if (!$transition) {
             $keys = array_merge($keys, ['observationVersion','operationReference']);
@@ -1005,7 +1005,7 @@ final class PostgresStore implements PaymentStore
         // Failure: exponential backoff, 8 attempts, then exhausted (an alert).
         // Success: the provider answered. A terminal payment leaves the queue by the pending predicate; one
         // still pending (abandoned checkout, unpaid ticket) is observed again after a tenth of its age,
-        // between 30 s and 1 h, and PARKED past the horizon (0.11.0). Before, every pending payment was
+        // between 30 s and 1 h, and PARKED past the horizon (0.12.0). Before, every pending payment was
         // polled every 30 s forever.
         $pending = "(SELECT CASE WHEN a.age >= ? THEN '".self::PARKED_DUE."'::timestamptz
                 ELSE clock_timestamp()+(LEAST(3600,GREATEST(30,a.age/10)) * interval '1 second') END

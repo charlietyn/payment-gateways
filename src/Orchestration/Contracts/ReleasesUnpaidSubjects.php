@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Ronu\PaymentGateways\Orchestration\Contracts;
 
 /**
- * Optional (0.11.0): a product that holds something while a payment is open (stock, a seat, a venue's
+ * Optional (0.12.0): a product that holds something while a payment is open (stock, a seat, a venue's
  * capacity) and wants it back as soon as the provider says the payment ended WITHOUT money.
  *
  * The worker calls it for the outbox event `payment.failed`, emitted once when an unpaid payment

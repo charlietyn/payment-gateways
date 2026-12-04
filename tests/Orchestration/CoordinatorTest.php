@@ -1348,7 +1348,7 @@ final class CoordinatorTest extends TestCase
         };
         $worker = new RecoveryWorker($this->store, $this->coordinator, $this->accounts, $this->createMock(Fulfillment::class), failures: $reporter);
         self::assertSame(['processed' => 0,'deferred' => 1], $worker->inbox());
-        // 0.11.0: a deferred inbox event leaves a trace with its reason (it used to be silent).
+        // 0.12.0: a deferred inbox event leaves a trace with its reason (it used to be silent).
         self::assertSame('inbox', $reported[0][0]);
         self::assertSame('concurrent_observation', $reported[0][1]);
         self::assertArrayHasKey('inbox', $reported[0][2]);
@@ -1494,14 +1494,19 @@ final class CoordinatorTest extends TestCase
 
     public function test_a_declined_payment_emits_payment_failed_once_and_only_an_opted_in_product_is_told(): void
     {
-        // 0.11.0. Before, nothing told the product: whatever it held waited for its own expiry.
+        // 0.12.0. Before, nothing told the product: whatever it held waited for its own expiry.
         $payment = $this->start();
         $this->gateway->method('getPayment')->willReturnCallback(fn () => $this->payment($payment['reference'], PaymentStatus::Failed));
         $plain = new RecoveryWorker($this->store, $this->coordinator, $this->accounts, $this->createMock(Fulfillment::class));
         self::assertSame(['processed' => 1, 'deferred' => 0], $plain->reconcile());
         self::assertSame(['payment.failed'], $this->db->query('SELECT type FROM outbox')->fetchAll(PDO::FETCH_COLUMN));
         $payload = json_decode((string) $this->db->query('SELECT payload FROM outbox')->fetchColumn(), true);
-        self::assertSame(['version' => 1, 'reference' => $payment['reference'], 'subject' => 'invoice:uuid-example', 'minor' => '12000', 'currency' => 'ARS', 'state' => 'failed'], array_intersect_key($payload, array_flip(['version', 'reference', 'subject', 'minor', 'currency', 'state'])));
+        // jsonb keeps its own key order: compare strictly, but by key.
+        $expected = ['version' => 1, 'reference' => $payment['reference'], 'subject' => 'invoice:uuid-example', 'minor' => '12000', 'currency' => 'ARS', 'state' => 'failed'];
+        $actual = array_intersect_key($payload, $expected);
+        ksort($expected);
+        ksort($actual);
+        self::assertSame($expected, $actual);
 
         // A product that does not opt in: acknowledged, nothing called, no alert.
         $this->db->exec('UPDATE outbox SET delivered_at=NULL');
@@ -1544,7 +1549,7 @@ final class CoordinatorTest extends TestCase
 
     public function test_a_still_pending_payment_is_observed_less_often_as_it_ages_and_parked_past_the_horizon(): void
     {
-        // 0.11.0. An abandoned checkout used to be polled every 30 s forever.
+        // 0.12.0. An abandoned checkout used to be polled every 30 s forever.
         $payment = $this->start();
         $this->gateway->method('getPayment')->willReturnCallback(fn () => $this->payment($payment['reference'], PaymentStatus::RequiresAction));
         $worker = new RecoveryWorker($this->store, $this->coordinator, $this->accounts, $this->createMock(Fulfillment::class));

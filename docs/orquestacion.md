@@ -73,7 +73,7 @@ Requieren un `FinancialEventConsumer`. Sin él, el outbox los retiene con reinte
 consumidor debe deduplicar por ID de evento estable y usar `observationVersion`, porque la entrega
 concurrente puede reordenarlos. Los payloads no llevan IDs del proveedor ni cuerpos crudos.
 
-### `payment.failed` (0.11.0)
+### `payment.failed` (0.12.0)
 
 Cuando un pago **sin cobrar** pasa a `failed` o `canceled`, el coordinador emite una vez `payment.failed`
 (`{version, reference, subject, minor, currency, state}`). Es **opcional para el producto**: el worker solo
@@ -91,14 +91,14 @@ soltó lo retenido responde `deliver() → false` y el pago se compensa por el c
 - `RecoveryWorker` reconcilia los pagos y refunds pendientes. Cada observación se hace fuera de
   transacción; `PREPARED` nunca se envía desde el worker.
 - Un elemento se agota tras **ocho** intentos fallidos y se queda donde está: no se mueve ni se borra.
-- **Pagos que siguen pendientes (0.11.0).** Si el proveedor contesta «sigue pendiente» (checkout
+- **Pagos que siguen pendientes (0.12.0).** Si el proveedor contesta «sigue pendiente» (checkout
   abandonado, ticket sin pagar), la siguiente observación llega tras **una décima parte de la edad del
-  pago**, entre 30 s y 1 h. Pasado el horizonte (`payments.pending_horizon_seconds`, por defecto 7 días;
+  pago**, entre 30 s y 1 h. Pasado el horizonte (`payments.pending_horizon_seconds`, por defecto 604800 s = 7 días, admite de 3600 a 31536000;
   `PostgresStore::PENDING_HORIZON_SECONDS`) el pago queda **aparcado** (`reconcile_due =
   PostgresStore::PARKED_DUE`): no se vuelve a consultar, no cuenta como pendiente en `metrics()`,
   `queueStatus()` ni en la salud del back office, y no es una alerta. Si el dinero llega tarde, el webhook
   lo procesa igual (el inbox no depende de la reconciliación); «Reconciliar» desde el back office
-  (`requestReconciliation`) lo observa una vez más. Antes de 0.11.0 cada pago pendiente se consultaba cada
+  (`requestReconciliation`) lo observa una vez más. Antes de 0.12.0 cada pago pendiente se consultaba cada
   30 s para siempre.
 - **El worker tiene que correr siempre.** El webhook solo se guarda (inbox); procesarlo, entregar el pago al
   producto y conciliar lo hace `payments:run work`, que el `PaymentServiceProvider` programa cada minuto.
@@ -117,13 +117,13 @@ esperar. El precio es que el manejador de excepciones de la aplicación no se en
 | `checkout` | El checkout se envió y el resultado es incierto                      | `202`, `operationState: UNKNOWN`         |
 | `refund`   | El refund se envió y el resultado es incierto                        | `202`, `operationState: UNKNOWN`         |
 | `request`  | Una acción HTTP falló de forma inesperada (base, adaptador, proveedor) | `503`, `error: payment_unavailable`    |
-| `inbox`    | El worker no pudo procesar un webhook recibido (0.11.0)               | nadie: se reintenta                      |
-| `outbox`   | El worker no pudo entregar un evento al producto (0.11.0)             | nadie: se reintenta                      |
-| `reconcile`| Una reconciliación no pudo observar o aplicar el estado (0.11.0)      | nadie: se reintenta con espera           |
+| `inbox`    | El worker no pudo procesar un webhook recibido (0.12.0)               | nadie: se reintenta                      |
+| `outbox`   | El worker no pudo entregar un evento al producto (0.12.0)             | nadie: se reintenta                      |
+| `reconcile`| Una reconciliación no pudo observar o aplicar el estado (0.12.0)      | nadie: se reintenta con espera           |
 
 - `Contracts\FailureReporter::report($stage, $error, $context)` es el puerto. `$context` lleva sólo
   identificadores: `operation`, `intent`, `account`, `route`; en el worker, `inbox`, `resource`, `event`,
-  `type`. Antes de 0.11.0 los fallos del worker no dejaban rastro: un webhook quedaba `FAILED` sin motivo.
+  `type`. Antes de 0.12.0 los fallos del worker no dejaban rastro: un webhook quedaba `FAILED` sin motivo.
 - Se llama después de confirmar el estado en la base y una sola vez por envío: repetir la petición con
   la misma clave responde desde el almacenamiento y no vuelve a reportar.
 - Un reporter que lanza se ignora.

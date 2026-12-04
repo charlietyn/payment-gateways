@@ -6,7 +6,9 @@ romper la API, y aquí se dice cómo.
 
 ## [Sin publicar]
 
-Hallazgos de la prueba de punta a punta de Eros (2026-12-04). Todo es compatible: sin configurar nada,
+## [0.12.0-alpha.1] — 2026-12-04
+
+Hallazgos de una prueba de punta a punta en un proyecto piloto (2026-12-04). Todo es compatible: sin configurar nada,
 el comportamiento solo cambia en H8 (menos consultas al proveedor) y en que los fallos del worker se ven.
 
 ### Añadido

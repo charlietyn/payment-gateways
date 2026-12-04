@@ -89,7 +89,7 @@ final class FailureReportingTest extends TestCase
 
     public function test_a_worker_failure_logs_its_stage_and_public_reason(): void
     {
-        // RecoveryWorker (0.11.0) reports every deferred inbox/outbox/reconciliation item this way.
+        // RecoveryWorker (0.12.0) reports every deferred inbox/outbox/reconciliation item this way.
         (new FailureReporting($this->logger()))->report(FailureReporter::INBOX, new \Ronu\PaymentGateways\Orchestration\PaymentError('remote_resource_missing', 503), ['inbox' => '7', 'account' => 'mp-ar', 'resource' => '81211215585715']);
 
         self::assertSame('inbox', $this->lines[0]['context']['stage']);

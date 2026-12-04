@@ -85,7 +85,7 @@ final class TableSubjectAdapter implements ProductAdapter, ManualCompensation
         return $problems === [] ? true : $this->notReady($problems);
     }
 
-    /** @var array<string, string> code → stored value (0.11.0, status.resolver) */
+    /** @var array<string, string> code → stored value (0.12.0, status.resolver) */
     private array $storedStatuses = [];
 
     /** The column value for a logical status code: the code itself, or what status.resolver says. */

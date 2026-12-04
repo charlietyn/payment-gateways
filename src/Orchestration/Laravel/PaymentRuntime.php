@@ -43,7 +43,7 @@ final class PaymentRuntime
         if ($connection->getDriverName() !== 'pgsql') {
             throw new PaymentError('unsupported_storage', 503);
         }
-        // Optional (0.11.0): how long a still-pending payment keeps being reconciled before it is parked.
+        // Optional (0.12.0): how long a still-pending payment keeps being reconciled before it is parked.
         return $this->storage = new PostgresStore($connection->getPdo(), $this->configuration['tables'], (int) ($this->configuration['pending_horizon_seconds'] ?? PostgresStore::PENDING_HORIZON_SECONDS));
     }
 

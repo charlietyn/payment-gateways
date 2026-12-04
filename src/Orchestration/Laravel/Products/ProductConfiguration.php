@@ -138,7 +138,7 @@ final readonly class ProductConfiguration
             $problems[] = 'expires.lateDelivery must be reject or accept';
         }
 
-        // 0.11.0: the status column may hold a reference (a master id) instead of the code itself.
+        // 0.12.0: the status column may hold a reference (a master id) instead of the code itself.
         $statusResolver = $status['resolver'] ?? null;
         if ($statusResolver !== null && (!is_string($statusResolver) || !self::isClassName($statusResolver))) {
             $problems[] = 'status.resolver must be a class name';

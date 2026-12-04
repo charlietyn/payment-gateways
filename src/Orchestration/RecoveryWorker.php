@@ -90,7 +90,7 @@ final class RecoveryWorker
                     throw new PaymentError('invalid_event', 503);
                 }
                 if ($event['type'] === 'payment.failed') {
-                    // Opt-in (0.11.0): only a product that holds something is told; for the rest it is a no-op.
+                    // Opt-in (0.12.0): only a product that holds something is told; for the rest it is a no-op.
                     if ($this->product instanceof ReleasesUnpaidSubjects) {
                         $this->product->release($event['eventId'], $intent['subject'], $event['payload']);
                     }
@@ -225,7 +225,7 @@ final class RecoveryWorker
     }
 
     /**
-     * Called after the retry state is durable. Before 0.11.0 these failures left no trace at all
+     * Called after the retry state is durable. Before 0.12.0 these failures left no trace at all
      * (an inbox row became FAILED with no reason). A failing reporter never changes the outcome.
      *
      * @param array<string, string> $context identifiers only

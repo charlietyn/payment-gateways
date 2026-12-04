@@ -33,7 +33,7 @@ final class FixedActors implements ActorResolver
     }
 }
 
-/** Status codes kept in a master table: the column holds the master's id (0.11.0 status.resolver). */
+/** Status codes kept in a master table: the column holds the master's id (0.12.0 status.resolver). */
 final class MasterStatuses implements \Ronu\PaymentGateways\Orchestration\Laravel\Products\StatusResolver
 {
     /** @var array<string, int> */

@@ -24,7 +24,7 @@ interface FailureReporter
 
     /**
      * The worker could not process a received webhook; it stays in the inbox and is retried.
-     * Before 0.11.0 this was silent: the inbox row became FAILED with no trace of why.
+     * Before 0.12.0 this was silent: the inbox row became FAILED with no trace of why.
      */
     public const INBOX = 'inbox';
 

@@ -57,7 +57,7 @@ demás (dar acceso, enviar un correo, preparar un envío) lo hacen **listeners d
 Si algo está mal, `ready()` devuelve `false`, registra **todos** los problemas en el log y la API responde
 `adapter_not_ready` (503), nunca un 500.
 
-### 1.0 Estados en una tabla maestra (`status.resolver`, 0.11.0)
+### 1.0 Estados en una tabla maestra (`status.resolver`, 0.12.0)
 
 Si la columna de estado no guarda el estado sino una referencia a él (`status_id` → `masters.statuses.id`),
 la configuración **sigue declarando códigos lógicos** y una clase del proyecto dice qué valor de la columna
@@ -170,7 +170,7 @@ mismo contrato: precio y dueño autoritativos en `resolve`, entrega deduplicada 
 (también `false`), compensación que nunca asume el reembolso, y consumo de eventos que ignora observaciones
 viejas. Si quiere reintentos o sujetos compartidos, lo declara en su `Quote` (`retryable`, `shared`).
 
-### 2.1 Soltar lo retenido cuando el pago falla (`ReleasesUnpaidSubjects`, 0.11.0)
+### 2.1 Soltar lo retenido cuando el pago falla (`ReleasesUnpaidSubjects`, 0.12.0)
 
 Un adaptador que retiene algo mientras el pago está abierto (una plaza, el cupo de un local, stock) puede
 implementar además `Contracts\ReleasesUnpaidSubjects`. El worker le llama `release($eventId, $subject,
