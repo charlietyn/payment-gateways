@@ -25,6 +25,8 @@ final class FailureReporting implements FailureReporter
                 'stage' => $stage,
                 'exception' => $error::class,
                 'at' => basename($error->getFile()).':'.$error->getLine(),
+                // A PaymentError's reason is a fixed public code (never data), and the most useful part.
+                'reason' => $error instanceof \Ronu\PaymentGateways\Orchestration\PaymentError ? $error->reason : null,
                 'retryable' => $error instanceof GatewayException ? $error->retryable : null,
                 'status' => $error instanceof GatewayException ? $error->httpStatus : null,
                 'provider_code' => $error instanceof GatewayException ? $error->providerCode : null,

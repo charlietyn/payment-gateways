@@ -15,9 +15,23 @@ final class PostgresStore implements PaymentStore
     /** @var array<string, string> */
     private array $tables;
 
-    /** @param array<string,array{schema:string,table:string}> $tables */
-    public function __construct(private PDO $db, array $tables)
+    /**
+     * 0.12.0 — how long a payment the provider still reports as pending keeps being reconciled.
+     * Long enough for offline methods (a cash ticket can be paid days later); past it the payment is
+     * PARKED: no more polling, not pending, not an alert. A late payment still arrives by webhook (the
+     * inbox does not depend on reconciliation), and requestReconciliation() observes it once more.
+     */
+    public const PENDING_HORIZON_SECONDS = 604800;
+
+    /** reconcile_due of a parked payment. Not 'infinity': the gauges subtract it from now(). */
+    public const PARKED_DUE = '9999-12-31 00:00:00+00';
+
+    /** @param array<string, array{schema: string, table: string}> $tables */
+    public function __construct(private PDO $db, array $tables, private int $pendingHorizonSeconds = self::PENDING_HORIZON_SECONDS)
     {
+        if ($pendingHorizonSeconds < 3600 || $pendingHorizonSeconds > 31536000) {
+            throw new PaymentError('invalid_pending_horizon', 422);
+        }
         if ($db->getAttribute(PDO::ATTR_DRIVER_NAME) !== 'pgsql') {
             throw new PaymentError('unsupported_storage', 503);
         }
@@ -278,7 +292,7 @@ final class PostgresStore implements PaymentStore
         $queues = [
             'inbox' => ['source' => "{$t['inbox']} q", 'pending' => "q.state<>'PROCESSED' AND q.account_alias = ANY(?::text[])", 'args' => ['{'.implode(',', $accounts).'}'], 'attempts' => 'q.attempts', 'due' => 'q.next_due', 'lease' => 'q.leased_until'],
             'outbox' => ['source' => "{$t['outbox']} q JOIN {$t['intents']} i ON i.reference=q.intent_reference", 'pending' => "q.delivered_at IS NULL AND {$visible}", 'args' => $visibleArgs, 'attempts' => 'q.attempts', 'due' => 'q.next_due', 'lease' => 'q.leased_until'],
-            'intents' => ['source' => "{$t['reconciliation']} r JOIN {$t['intents']} i USING(reference)", 'pending' => "{$this->reconciliationPendingPredicate()} AND {$visible}", 'args' => $visibleArgs, 'attempts' => 'r.reconcile_attempts', 'due' => 'r.reconcile_due', 'lease' => 'r.reconcile_until'],
+            'intents' => ['source' => "{$t['reconciliation']} r JOIN {$t['intents']} i USING(reference)", 'pending' => "{$this->reconciliationPendingPredicate()} AND {$this->notParked()} AND {$visible}", 'args' => $visibleArgs, 'attempts' => 'r.reconcile_attempts', 'due' => 'r.reconcile_due', 'lease' => 'r.reconcile_until'],
         ];
         $result = [];
         $alerts = [];
@@ -435,14 +449,16 @@ final class PostgresStore implements PaymentStore
     /** @param array<string, mixed> $payload */
     public function recordEvent(string $eventId, string $type, array $payload): void
     {
-        if (!in_array($type, ['payment.captured','payment.refunded','payment.dispute_updated'], true) || ($payload['version'] ?? null) !== 1) {
+        if (!in_array($type, ['payment.captured','payment.failed','payment.refunded','payment.dispute_updated'], true) || ($payload['version'] ?? null) !== 1) {
             throw new PaymentError('unsupported_event', 503);
         }
         $keys = ['version','reference','subject','minor','currency'];
-        if ($type !== 'payment.captured') {
+        // payment.captured and payment.failed (0.12.0) are payment transitions; the others name an operation.
+        $transition = in_array($type, ['payment.captured', 'payment.failed'], true);
+        if (!$transition) {
             $keys = array_merge($keys, ['observationVersion','operationReference']);
         }
-        if ($type === 'payment.dispute_updated') {
+        if ($type === 'payment.dispute_updated' || $type === 'payment.failed') {
             $keys[] = 'state';
         }
         $actual = array_keys($payload);
@@ -451,15 +467,18 @@ final class PostgresStore implements PaymentStore
         if ($actual !== $keys || !is_string($payload['subject']) || $payload['subject'] === '' || strlen($payload['subject']) > 128 || !is_string($payload['minor']) || !preg_match('/^[1-9][0-9]{0,18}$/D', $payload['minor']) || (strlen($payload['minor']) === 19 && strcmp($payload['minor'], '9223372036854775807') > 0) || !is_string($payload['currency']) || !preg_match('/^[A-Z]{3}$/D', $payload['currency'])) {
             throw new PaymentError('invalid_event', 503);
         }
-        foreach ([$eventId,$payload['reference'],...($type === 'payment.captured' ? [] : [$payload['operationReference']])] as $id) {
+        foreach ([$eventId,$payload['reference'],...($transition ? [] : [$payload['operationReference']])] as $id) {
             if (!is_string($id) || !preg_match('/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/D', $id)) {
                 throw new PaymentError('invalid_event', 503);
             }
         }
-        if ($type !== 'payment.captured' && (!is_int($payload['observationVersion']) || $payload['observationVersion'] < 1)) {
+        if (!$transition && (!is_int($payload['observationVersion']) || $payload['observationVersion'] < 1)) {
             throw new PaymentError('invalid_event', 503);
         }
         if ($type === 'payment.dispute_updated' && !in_array($payload['state'], ['opened','won','lost'], true)) {
+            throw new PaymentError('invalid_event', 503);
+        }
+        if ($type === 'payment.failed' && !in_array($payload['state'], ['failed','canceled'], true)) {
             throw new PaymentError('invalid_event', 503);
         }
         $this->query("INSERT INTO {$this->tables['outbox']} (event_id,intent_reference,type,version,payload) VALUES (?,?,?,1,?::jsonb)", [$eventId, $payload['reference'], $type, CanonicalJson::encode($payload)]);
@@ -983,17 +1002,32 @@ final class PostgresStore implements PaymentStore
 
     public function finishReconciliation(string $reference, string $token, bool $success): bool
     {
-        return $this->query("UPDATE {$this->tables['reconciliation']}
+        // Failure: exponential backoff, 8 attempts, then exhausted (an alert).
+        // Success: the provider answered. A terminal payment leaves the queue by the pending predicate; one
+        // still pending (abandoned checkout, unpaid ticket) is observed again after a tenth of its age,
+        // between 30 s and 1 h, and PARKED past the horizon (0.12.0). Before, every pending payment was
+        // polled every 30 s forever.
+        $pending = "(SELECT CASE WHEN a.age >= ? THEN '".self::PARKED_DUE."'::timestamptz
+                ELSE clock_timestamp()+(LEAST(3600,GREATEST(30,a.age/10)) * interval '1 second') END
+            FROM (SELECT COALESCE(floor(extract(epoch FROM clock_timestamp()))::bigint-min((o.data->>'created_at')::bigint),0) AS age
+                FROM {$this->tables['operations']} o WHERE o.intent_reference=r.reference AND o.kind='create') a)";
+        return $this->query("UPDATE {$this->tables['reconciliation']} r
             SET reconcile_token=NULL,reconcile_until=NULL,
-                reconcile_due=clock_timestamp()+(CASE WHEN ?::boolean THEN 30 ELSE LEAST(300,5*power(2,reconcile_attempts-1)) END * interval '1 second'),
+                reconcile_due=CASE WHEN ?::boolean THEN {$pending} ELSE clock_timestamp()+(LEAST(300,5*power(2,reconcile_attempts-1)) * interval '1 second') END,
                 reconcile_attempts=CASE WHEN ?::boolean THEN 0 ELSE reconcile_attempts END
-            WHERE reference=? AND reconcile_token=? AND reconcile_until>clock_timestamp()", [$success ? 'true' : 'false', $success ? 'true' : 'false', $reference, $token])->rowCount() === 1;
+            WHERE r.reference=? AND reconcile_token=? AND reconcile_until>clock_timestamp()", [$success ? 'true' : 'false', $this->pendingHorizonSeconds, $success ? 'true' : 'false', $reference, $token])->rowCount() === 1;
     }
 
     /** A terminal legacy intent may never have owned a queue row. Preserve an active lease. */
     private function rearmReconciliation(string $reference): void
     {
         $this->query("INSERT INTO {$this->tables['reconciliation']} (reference) VALUES (?) ON CONFLICT(reference) DO UPDATE SET reconcile_due=clock_timestamp(),reconcile_attempts=0", [$reference]);
+    }
+
+    /** A parked payment (see PENDING_HORIZON_SECONDS) is neither pending work nor an alert. */
+    private function notParked(): string
+    {
+        return "r.reconcile_due < '".self::PARKED_DUE."'::timestamptz";
     }
 
     private function reconciliationPendingPredicate(): string
@@ -1011,7 +1045,7 @@ final class PostgresStore implements PaymentStore
         return match ($queue) {
             'inbox' => ['source' => $this->tables['inbox'], 'table' => $this->tables['inbox'], 'id' => 'id', 'attempts' => 'attempts', 'lease' => 'leased_until', 'due' => 'next_due', 'pending' => "state<>'PROCESSED'", 'detail' => 'account_alias', 'lock' => 'FOR UPDATE'],
             'outbox' => ['source' => $this->tables['outbox'], 'table' => $this->tables['outbox'], 'id' => 'event_id', 'attempts' => 'attempts', 'lease' => 'leased_until', 'due' => 'next_due', 'pending' => 'delivered_at IS NULL', 'detail' => 'type', 'lock' => 'FOR UPDATE'],
-            'intents' => ['source' => "{$this->tables['reconciliation']} r JOIN {$this->tables['intents']} i USING(reference)", 'table' => $this->tables['reconciliation'], 'id' => 'reference', 'attempts' => 'reconcile_attempts', 'lease' => 'reconcile_until', 'due' => 'reconcile_due', 'pending' => $this->reconciliationPendingPredicate(), 'detail' => "i.data->>'state'", 'lock' => 'FOR UPDATE OF r'],
+            'intents' => ['source' => "{$this->tables['reconciliation']} r JOIN {$this->tables['intents']} i USING(reference)", 'table' => $this->tables['reconciliation'], 'id' => 'reference', 'attempts' => 'reconcile_attempts', 'lease' => 'reconcile_until', 'due' => 'reconcile_due', 'pending' => $this->reconciliationPendingPredicate().' AND '.$this->notParked(), 'detail' => "i.data->>'state'", 'lock' => 'FOR UPDATE OF r'],
             default => throw new PaymentError('invalid_queue', 422),
         };
     }
@@ -1170,7 +1204,7 @@ final class PostgresStore implements PaymentStore
         $status = [];
         foreach (['outbox','inbox','intents'] as $queue) {
             $pending = match ($queue) {
-                'outbox' => 'delivered_at IS NULL', 'inbox' => "state<>'PROCESSED'", default => $this->reconciliationPendingPredicate()
+                'outbox' => 'delivered_at IS NULL', 'inbox' => "state<>'PROCESSED'", default => $this->reconciliationPendingPredicate().' AND '.$this->notParked()
             };
             $attempts = $queue === 'intents' ? 'reconcile_attempts' : 'attempts';
             $source = $queue === 'intents' ? "{$this->tables['reconciliation']} r JOIN {$this->tables['intents']} i USING(reference)" : $this->tables[$queue];

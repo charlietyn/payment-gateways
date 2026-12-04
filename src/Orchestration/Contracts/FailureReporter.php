@@ -23,6 +23,18 @@ interface FailureReporter
     public const REQUEST = 'request';
 
     /**
+     * The worker could not process a received webhook; it stays in the inbox and is retried.
+     * Before 0.12.0 this was silent: the inbox row became FAILED with no trace of why.
+     */
+    public const INBOX = 'inbox';
+
+    /** The worker could not deliver an outbox event to the product; it is retried. */
+    public const OUTBOX = 'outbox';
+
+    /** A reconciliation pass could not observe or apply the provider's state; it is retried with backoff. */
+    public const RECONCILE = 'reconcile';
+
+    /**
      * Called after the durable state is committed. An implementation that throws is ignored.
      *
      * @param array<string, string> $context Identifiers only (operation, intent, account, route): never payloads or credentials.

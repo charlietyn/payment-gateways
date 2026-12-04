@@ -50,6 +50,7 @@ final readonly class ProductConfiguration
         public string $receiptsTable,
         public string $notificationsTable,
         public string $actorResolver,
+        public ?string $statusResolver = null,
     ) {
     }
 
@@ -137,8 +138,15 @@ final readonly class ProductConfiguration
             $problems[] = 'expires.lateDelivery must be reject or accept';
         }
 
+        // 0.12.0: the status column may hold a reference (a master id) instead of the code itself.
+        $statusResolver = $status['resolver'] ?? null;
+        if ($statusResolver !== null && (!is_string($statusResolver) || !self::isClassName($statusResolver))) {
+            $problems[] = 'status.resolver must be a class name';
+            $statusResolver = null;
+        }
+
         $resolver = $raw['actorResolver'] ?? null;
-        if (!is_string($resolver) || !preg_match('/^\\\\?[A-Za-z_][A-Za-z0-9_]*(\\\\[A-Za-z_][A-Za-z0-9_]*)*$/D', $resolver)) {
+        if (!is_string($resolver) || !self::isClassName($resolver)) {
             $problems[] = 'actorResolver must be a class name';
         }
         $retries = $raw['retries'] ?? true;
@@ -196,7 +204,19 @@ final readonly class ProductConfiguration
             $configuration['receiptsTable'],
             $configuration['notificationsTable'],
             ltrim($resolver, '\\'),
+            $statusResolver === null ? null : ltrim($statusResolver, '\\'),
         ), []];
+    }
+
+    /** @return list<string> Every logical status code the adapter reads or writes. */
+    public function statusCodes(): array
+    {
+        return array_values(array_unique([...$this->payable, ...array_filter([$this->paid, $this->refunded, $this->partiallyRefunded, $this->disputed])]));
+    }
+
+    private static function isClassName(string $value): bool
+    {
+        return (bool) preg_match('/^\\\\?[A-Za-z_][A-Za-z0-9_]*(\\\\[A-Za-z_][A-Za-z0-9_]*)*$/D', $value);
     }
 
     /** More than one actor may pay the same subject. */

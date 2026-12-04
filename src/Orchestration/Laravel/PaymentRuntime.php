@@ -43,7 +43,8 @@ final class PaymentRuntime
         if ($connection->getDriverName() !== 'pgsql') {
             throw new PaymentError('unsupported_storage', 503);
         }
-        return $this->storage = new PostgresStore($connection->getPdo(), $this->configuration['tables']);
+        // Optional (0.12.0): how long a still-pending payment keeps being reconciled before it is parked.
+        return $this->storage = new PostgresStore($connection->getPdo(), $this->configuration['tables'], (int) ($this->configuration['pending_horizon_seconds'] ?? PostgresStore::PENDING_HORIZON_SECONDS));
     }
 
     public function accounts(): ConfiguredAccounts
@@ -158,7 +159,8 @@ final class PaymentRuntime
             $adapter,
             $adapter,
             new RefundCoordinator($this->store(), $this->accounts(), new GatewayRefundEvidenceReader(), false),
-            $this->disputes()
+            $this->disputes(),
+            $this->failures()
         );
     }
 }

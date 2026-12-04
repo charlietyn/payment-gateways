@@ -1334,8 +1334,24 @@ final class CoordinatorTest extends TestCase
             });
             return $this->payment($payment['reference'], PaymentStatus::RequiresAction);
         });
-        $worker = new RecoveryWorker($this->store, $this->coordinator, $this->accounts, $this->createMock(Fulfillment::class));
+        $reported = [];
+        $reporter = new class ($reported) implements \Ronu\PaymentGateways\Orchestration\Contracts\FailureReporter {
+            /** @param list<array{0: string, 1: string, 2: array<string, string>}> $reported */
+            public function __construct(private array &$reported)
+            {
+            }
+
+            public function report(string $stage, \Throwable $error, array $context = []): void
+            {
+                $this->reported[] = [$stage, $error instanceof PaymentError ? $error->reason : $error::class, $context];
+            }
+        };
+        $worker = new RecoveryWorker($this->store, $this->coordinator, $this->accounts, $this->createMock(Fulfillment::class), failures: $reporter);
         self::assertSame(['processed' => 0,'deferred' => 1], $worker->inbox());
+        // 0.12.0: a deferred inbox event leaves a trace with its reason (it used to be silent).
+        self::assertSame('inbox', $reported[0][0]);
+        self::assertSame('concurrent_observation', $reported[0][1]);
+        self::assertArrayHasKey('inbox', $reported[0][2]);
         self::assertSame([false], $io);
         self::assertSame('http://127.0.0.1:55455/newer', $this->store->intent($payment['reference'])['next_action']['url']);
         self::assertSame('FAILED', $this->db->query('SELECT state FROM inbox')->fetchColumn());
@@ -1474,6 +1490,101 @@ final class CoordinatorTest extends TestCase
         self::assertSame('2000', $this->store->intent($first['reference'])['refunded_minor']);
         self::assertSame(['pending' => 0, 'exhausted' => 0], $this->store->queueStatus()['intents']);
         self::assertSame(1, $this->posts);
+    }
+
+    public function test_a_declined_payment_emits_payment_failed_once_and_only_an_opted_in_product_is_told(): void
+    {
+        // 0.12.0. Before, nothing told the product: whatever it held waited for its own expiry.
+        $payment = $this->start();
+        $this->gateway->method('getPayment')->willReturnCallback(fn () => $this->payment($payment['reference'], PaymentStatus::Failed));
+        $plain = new RecoveryWorker($this->store, $this->coordinator, $this->accounts, $this->createMock(Fulfillment::class));
+        self::assertSame(['processed' => 1, 'deferred' => 0], $plain->reconcile());
+        self::assertSame(['payment.failed'], $this->db->query('SELECT type FROM outbox')->fetchAll(PDO::FETCH_COLUMN));
+        $payload = json_decode((string) $this->db->query('SELECT payload FROM outbox')->fetchColumn(), true);
+        // jsonb keeps its own key order: compare strictly, but by key.
+        $expected = ['version' => 1, 'reference' => $payment['reference'], 'subject' => 'invoice:uuid-example', 'minor' => '12000', 'currency' => 'ARS', 'state' => 'failed'];
+        $actual = array_intersect_key($payload, $expected);
+        ksort($expected);
+        ksort($actual);
+        self::assertSame($expected, $actual);
+
+        // A product that does not opt in: acknowledged, nothing called, no alert.
+        $this->db->exec('UPDATE outbox SET delivered_at=NULL');
+        self::assertSame(['delivered' => 1, 'failed' => 0], $plain->outbox());
+
+        // A product that opts in is told once per event.
+        $this->db->exec('UPDATE outbox SET delivered_at=NULL');
+        $released = [];
+        $product = new class ($released) implements Fulfillment, \Ronu\PaymentGateways\Orchestration\Contracts\ReleasesUnpaidSubjects {
+            /** @param list<array{0: string, 1: string}> $released */
+            public function __construct(private array &$released)
+            {
+            }
+
+            public function deliver(string $eventId, string $subject, array $payload): bool
+            {
+                throw new \LogicException('never delivered');
+            }
+
+            public function compensate(string $eventId, string $subject, array $payload): void
+            {
+                throw new \LogicException('never compensated');
+            }
+
+            public function release(string $eventId, string $subject, array $payload): void
+            {
+                $this->released[] = [$subject, $payload['state']];
+            }
+        };
+        $optedIn = new RecoveryWorker($this->store, $this->coordinator, $this->accounts, $product);
+        self::assertSame(['delivered' => 1, 'failed' => 0], $optedIn->outbox());
+        self::assertSame([['invoice:uuid-example', 'failed']], $released);
+
+        // Observing the same failure again emits nothing new.
+        $this->db->exec("UPDATE reconciliation SET reconcile_due=clock_timestamp()-interval '1 second'");
+        $this->store->requestReconciliation($payment['reference']);
+        $plain->reconcile();
+        self::assertSame(1, (int) $this->db->query('SELECT count(*) FROM outbox')->fetchColumn());
+    }
+
+    public function test_a_still_pending_payment_is_observed_less_often_as_it_ages_and_parked_past_the_horizon(): void
+    {
+        // 0.12.0. An abandoned checkout used to be polled every 30 s forever.
+        $payment = $this->start();
+        $this->gateway->method('getPayment')->willReturnCallback(fn () => $this->payment($payment['reference'], PaymentStatus::RequiresAction));
+        $worker = new RecoveryWorker($this->store, $this->coordinator, $this->accounts, $this->createMock(Fulfillment::class));
+        $due = fn (): float => (float) $this->db->query('SELECT extract(epoch FROM reconcile_due-clock_timestamp()) FROM reconciliation')->fetchColumn();
+        $age = function (int $seconds) use ($payment): void {
+            $this->db->prepare("UPDATE operations SET data=jsonb_set(data,'{created_at}',to_jsonb(floor(extract(epoch FROM clock_timestamp()))::bigint-?)) WHERE intent_reference=? AND kind='create'")->execute([$seconds, $payment['reference']]);
+            $this->db->exec("UPDATE reconciliation SET reconcile_due=clock_timestamp()-interval '1 second'");
+        };
+
+        // Young: the floor, 30 s.
+        $age(60);
+        self::assertSame(['processed' => 1, 'deferred' => 0], $worker->reconcile());
+        self::assertEqualsWithDelta(30, $due(), 5);
+        // Two hours old: a tenth of its age, capped at one hour.
+        $age(7200);
+        self::assertSame(['processed' => 1, 'deferred' => 0], $worker->reconcile());
+        self::assertEqualsWithDelta(720, $due(), 5);
+        $age(86400);
+        self::assertSame(['processed' => 1, 'deferred' => 0], $worker->reconcile());
+        self::assertEqualsWithDelta(3600, $due(), 5);
+        self::assertSame(['pending' => 1, 'exhausted' => 0], $this->store->queueStatus()['intents']);
+
+        // Past the horizon: parked. Not polled, not pending, not an alert, attempts untouched.
+        $age(PostgresStore::PENDING_HORIZON_SECONDS + 60);
+        self::assertSame(['processed' => 1, 'deferred' => 0], $worker->reconcile());
+        self::assertSame(PostgresStore::PARKED_DUE, $this->db->query("SELECT to_char(reconcile_due AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS')||'+00' FROM reconciliation")->fetchColumn());
+        self::assertSame(['processed' => 0, 'deferred' => 0], $worker->reconcile());
+        self::assertSame(['pending' => 0, 'exhausted' => 0], $this->store->queueStatus()['intents']);
+        self::assertSame(0, $this->store->metrics()['intents']['pending']);
+        self::assertSame('0', (string) $this->db->query('SELECT reconcile_attempts FROM reconciliation')->fetchColumn());
+
+        // The operator's «reconcile» observes it once more, and it parks again.
+        self::assertSame('scheduled', $this->store->requestReconciliation($payment['reference']));
+        self::assertSame(['processed' => 1, 'deferred' => 0], $worker->reconcile());
+        self::assertSame(['pending' => 0, 'exhausted' => 0], $this->store->queueStatus()['intents']);
     }
 
     public function test_retired_refunds_allow_historical_replay_and_compensation_ack_but_not_new_writes(): void

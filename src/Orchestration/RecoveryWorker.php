@@ -4,12 +4,12 @@ declare(strict_types=1);
 
 namespace Ronu\PaymentGateways\Orchestration;
 
-use Ronu\PaymentGateways\Orchestration\Contracts\{AccountResolver, Fulfillment, FinancialEventConsumer};
+use Ronu\PaymentGateways\Orchestration\Contracts\{AccountResolver, Fulfillment, FinancialEventConsumer, FailureReporter, ReleasesUnpaidSubjects};
 
 /** Called by a dedicated worker/scheduler, never as a side effect of an HTTP GET. */
 final class RecoveryWorker
 {
-    public function __construct(private PostgresStore $store, private Coordinator $coordinator, private AccountResolver $accounts, private Fulfillment $product, private ?FinancialEventConsumer $financialEvents = null, private ?RefundCoordinator $refunds = null, private ?DisputeCoordinator $disputes = null)
+    public function __construct(private PostgresStore $store, private Coordinator $coordinator, private AccountResolver $accounts, private Fulfillment $product, private ?FinancialEventConsumer $financialEvents = null, private ?RefundCoordinator $refunds = null, private ?DisputeCoordinator $disputes = null, private ?FailureReporter $failures = null)
     {
     }
 
@@ -60,9 +60,10 @@ final class RecoveryWorker
                 if ($this->store->finishInbox($event['id'], $event['lease_token'], true)) {
                     $result['processed']++;
                 }
-            } catch (\Throwable) {
+            } catch (\Throwable $error) {
                 $this->store->finishInbox($event['id'], $event['lease_token'], false);
                 $result['deferred']++;
+                $this->report(FailureReporter::INBOX, $error, ['inbox' => (string) $event['id'], 'account' => (string) $event['account_alias'], 'resource' => (string) ($event['resource_id'] ?? '')]);
             }
         }
         return $result;
@@ -81,14 +82,19 @@ final class RecoveryWorker
                 break;
             }
             try {
-                if (!in_array($event['type'], ['payment.captured','payment.refunded','payment.dispute_updated'], true) || $event['version'] !== 1 || ($event['payload']['version'] ?? null) !== 1) {
+                if (!in_array($event['type'], ['payment.captured','payment.failed','payment.refunded','payment.dispute_updated'], true) || $event['version'] !== 1 || ($event['payload']['version'] ?? null) !== 1) {
                     throw new PaymentError('unsupported_event', 503);
                 }
                 $intent = $this->store->intent($event['payload']['reference']);
                 if ($intent === null || $intent['subject'] !== $event['payload']['subject']) {
                     throw new PaymentError('invalid_event', 503);
                 }
-                if ($event['type'] !== 'payment.captured') {
+                if ($event['type'] === 'payment.failed') {
+                    // Opt-in (0.12.0): only a product that holds something is told; for the rest it is a no-op.
+                    if ($this->product instanceof ReleasesUnpaidSubjects) {
+                        $this->product->release($event['eventId'], $intent['subject'], $event['payload']);
+                    }
+                } elseif ($event['type'] !== 'payment.captured') {
                     if ($this->financialEvents === null) {
                         throw new PaymentError('financial_consumer_missing', 503);
                     }
@@ -110,9 +116,10 @@ final class RecoveryWorker
                 if ($this->store->acknowledgeEvent($event['eventId'], $event['leaseToken'])) {
                     $result['delivered']++;
                 }
-            } catch (\Throwable) {
+            } catch (\Throwable $error) {
                 $this->store->failEvent($event['eventId'], $event['leaseToken']);
                 $result['failed']++;
+                $this->report(FailureReporter::OUTBOX, $error, ['event' => (string) $event['eventId'], 'type' => (string) $event['type'], 'intent' => (string) ($event['payload']['reference'] ?? '')]);
             }
         }
         return $result;
@@ -208,11 +215,26 @@ final class RecoveryWorker
                 if ($this->store->finishReconciliation($intent['reference'], $claim['token'], true)) {
                     $result['processed']++;
                 }
-            } catch (\Throwable) {
+            } catch (\Throwable $error) {
                 $this->store->finishReconciliation($claim['reference'], $claim['token'], false);
                 $result['deferred']++;
+                $this->report(FailureReporter::RECONCILE, $error, ['intent' => (string) $claim['reference']]);
             }
         }
         return $result;
+    }
+
+    /**
+     * Called after the retry state is durable. Before 0.12.0 these failures left no trace at all
+     * (an inbox row became FAILED with no reason). A failing reporter never changes the outcome.
+     *
+     * @param array<string, string> $context identifiers only
+     */
+    private function report(string $stage, \Throwable $error, array $context): void
+    {
+        try {
+            $this->failures?->report($stage, $error, $context);
+        } catch (\Throwable) {
+        }
     }
 }

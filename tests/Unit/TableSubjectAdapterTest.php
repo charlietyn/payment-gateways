@@ -33,6 +33,20 @@ final class FixedActors implements ActorResolver
     }
 }
 
+/** Status codes kept in a master table: the column holds the master's id (0.12.0 status.resolver). */
+final class MasterStatuses implements \Ronu\PaymentGateways\Orchestration\Laravel\Products\StatusResolver
+{
+    /** @var array<string, int> */
+    public array $ids = ['PENDING' => 11, 'PAID' => 12, 'REFUNDED' => 13, 'PARTIALLY_REFUNDED' => 14, 'DISPUTED' => 15];
+    public int $calls = 0;
+
+    public function stored(string $code): string|int|null
+    {
+        $this->calls++;
+        return $this->ids[$code] ?? null;
+    }
+}
+
 /** Generic payment scenarios of a configurable subject table (plan §9.4), on SQLite. */
 final class TableSubjectAdapterTest extends TestCase
 {
@@ -265,6 +279,38 @@ final class TableSubjectAdapterTest extends TestCase
     public function test_a_missing_subject_is_retried_never_dropped(): void
     {
         self::assertSame(['subject_missing', 503], $this->refusal(fn () => $this->adapter()->deliver('evt-x', 'C-none', $this->payment())));
+    }
+
+    public function test_a_status_resolver_writes_and_reads_master_ids_while_the_configuration_keeps_codes(): void
+    {
+        $masters = new MasterStatuses();
+        $this->container->instance(MasterStatuses::class, $masters);
+        $adapter = $this->adapter(['status' => ['payable' => ['PENDING'], 'paid' => 'PAID', 'refunded' => 'REFUNDED', 'partiallyRefunded' => 'PARTIALLY_REFUNDED', 'disputed' => 'DISPUTED', 'resolver' => MasterStatuses::class]]);
+        self::assertTrue($adapter->ready());
+        $this->subject('M-1', ['status' => '11']);
+        $this->subject('M-2', ['status' => '99']);
+
+        self::assertSame(12000, $adapter->resolve($this->owner, 'M-1')->amount->minor);
+        // A status the product set on its own (99) is not payable.
+        self::assertSame(['subject_unavailable', 409], $this->refusal(fn () => $adapter->resolve($this->owner, 'M-2')));
+        self::assertTrue($adapter->deliver('evt-m1', 'M-1', $this->payment()));
+        self::assertSame('12', $this->statusOf('M-1'));
+        self::assertFalse($adapter->deliver('evt-m2', 'M-1', $this->payment()));
+        self::assertSame('already_paid', $this->events[1]->reason);
+        $adapter->consume('r-m1', 'payment.refunded', ['version' => 1, 'observationVersion' => 3, 'subject' => 'M-1', 'minor' => '12000', 'currency' => 'ARS']);
+        self::assertSame('13', $this->statusOf('M-1'));
+        // Resolved once per code, then cached.
+        self::assertLessThanOrEqual(5, $masters->calls);
+    }
+
+    public function test_a_code_the_status_resolver_cannot_resolve_makes_the_adapter_not_ready(): void
+    {
+        $masters = new MasterStatuses();
+        unset($masters->ids['DISPUTED']);
+        $this->container->instance(MasterStatuses::class, $masters);
+        self::assertFalse($this->adapter(['status' => ['payable' => ['PENDING'], 'paid' => 'PAID', 'refunded' => 'REFUNDED', 'partiallyRefunded' => 'PARTIALLY_REFUNDED', 'disputed' => 'DISPUTED', 'resolver' => MasterStatuses::class]])->ready());
+        [, $problems] = ProductConfiguration::parse(['status' => ['resolver' => 'not a class']]);
+        self::assertContains('status.resolver must be a class name', $problems);
     }
 
     public function test_refunds_project_partial_then_full_and_ignore_older_observations(): void

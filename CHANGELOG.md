@@ -6,6 +6,40 @@ romper la API, y aquí se dice cómo.
 
 ## [Sin publicar]
 
+## [0.12.0-alpha.1] — 2026-12-04
+
+Hallazgos de una prueba de punta a punta en un proyecto piloto (2026-12-04). Todo es compatible: sin configurar nada,
+el comportamiento solo cambia en H8 (menos consultas al proveedor) y en que los fallos del worker se ven.
+
+### Añadido
+
+- **Los fallos del worker dejan rastro (H4).** `RecoveryWorker` recibe un `FailureReporter` opcional
+  (`failures:`) y reporta cada elemento diferido: etapas nuevas `FailureReporter::INBOX`, `OUTBOX` y
+  `RECONCILE`, con identificadores (`inbox`, `account`, `resource`, `event`, `type`, `intent`).
+  `PaymentRuntime::worker()` le pasa `failures()`. `Laravel\FailureReporting` añade al log el código
+  público de un `PaymentError` (`reason`). Antes un webhook que fallaba quedaba `FAILED` sin motivo en
+  ningún sitio.
+- **`payment.failed` (H7).** Cuando un pago sin cobrar pasa a `failed` o `canceled`, el coordinador
+  emite una vez `payment.failed` (`{version, reference, subject, minor, currency, state}`). Contrato
+  opcional `Contracts\ReleasesUnpaidSubjects::release()`: el worker solo se lo entrega a un producto
+  que lo implemente; para el resto se da por entregado sin efecto. `PostgresStore::recordEvent` lo
+  acepta.
+- **Estados en una tabla maestra (4.1/4.2).** `Laravel\Products\StatusResolver` y
+  `payments.product.status.resolver`: la configuración de `TableSubjectAdapter` sigue declarando
+  códigos lógicos y el resolver dice qué valor de la columna (p. ej. un id de `masters.statuses`)
+  corresponde a cada uno. `ready()` exige que todos se resuelvan. `ProductConfiguration::statusCodes()`.
+- `PostgresStore::PENDING_HORIZON_SECONDS`, `PostgresStore::PARKED_DUE` y el tercer argumento opcional
+  del constructor (`$pendingHorizonSeconds`, 1 h – 1 año); en Laravel, `payments.pending_horizon_seconds`.
+
+### Cambiado
+
+- **Pagos que siguen pendientes (H8).** Antes, cuando el proveedor contestaba «sigue pendiente», la
+  reconciliación volvía a preguntar a los 30 s **para siempre** (un checkout abandonado consultaba al
+  proveedor sin fin). Ahora la espera es una décima parte de la edad del pago (30 s – 1 h) y, pasado el
+  horizonte (7 días por defecto), el pago queda aparcado: no se consulta, no cuenta como pendiente en
+  `metrics()`, `queueStatus()` ni `operatorHealth()` y no es una alerta. Un webhook tardío se procesa
+  igual; `requestReconciliation()` lo observa una vez más. Sin cambios de esquema.
+
 ## [0.11.0-alpha.1] — 2026-12-01
 
 ### Añadido
