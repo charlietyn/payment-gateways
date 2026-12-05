@@ -6,6 +6,25 @@ romper la API, y aquí se dice cómo.
 
 ## [Sin publicar]
 
+## [0.13.0-alpha.1] — 2026-12-05
+
+### Añadido
+
+- **El adaptador genérico avisa del pago fallido.** `Laravel\Products\TableSubjectAdapter` implementa
+  `Contracts\ReleasesUnpaidSubjects`: con `payment.failed` anota la notificación en la tabla de
+  notificaciones y emite el evento nuevo `Laravel\Products\Events\PaymentSubjectFailed` (`eventId`,
+  `subject` base, `attempt`, `payload` con `state` `failed|canceled`). Solo si la fila existe y sigue en un
+  estado pagable: se anota una vez por `eventId` y se emite al menos una vez, nunca tras el pago. **No cambia el estado de la fila**: el comprador puede reintentar y
+  pagar después, y `deliver()` actúa como siempre. Liberar stock, plazas o cupos es un listener del proyecto
+  (ejemplo en `docs/adaptador-de-producto.md` §1.4).
+
+### Compatibilidad
+
+- Un proyecto con `TableSubjectAdapter` empieza a recibir `PaymentSubjectFailed` y a guardar filas
+  `payment.failed` en su tabla de notificaciones; sin listener, no pasa nada más. Antes el worker daba
+  esos eventos por entregados sin efecto. Los adaptadores propios no cambian: la interfaz sigue siendo
+  opcional.
+
 ## [0.12.0-alpha.1] — 2026-12-04
 
 Hallazgos de una prueba de punta a punta en un proyecto piloto (2026-12-04). Todo es compatible: sin configurar nada,
@@ -432,6 +451,7 @@ Primera versión etiquetada.
   OpenAPI. Aún no contra los sandbox (necesita credenciales de prueba).
 - En el emulador, cancelar un pago capturado en Plaza o Vector responde 500.
 
-[Sin publicar]: https://github.com/charlietyn/payment-gateways/compare/v0.3.0-alpha.2...HEAD
+[Sin publicar]: https://github.com/charlietyn/payment-gateways/compare/v0.13.0-alpha.1...HEAD
+[0.13.0-alpha.1]: https://github.com/charlietyn/payment-gateways/compare/v0.12.0-alpha.1...v0.13.0-alpha.1
 [0.3.0-alpha.2]: https://github.com/charlietyn/payment-gateways/compare/v0.2.0...v0.3.0-alpha.2
 [0.2.0]: https://github.com/charlietyn/payment-gateways/releases/tag/v0.2.0
