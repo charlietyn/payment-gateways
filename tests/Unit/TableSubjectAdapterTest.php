@@ -17,6 +17,7 @@ use Ronu\PaymentGateways\Orchestration\Actor;
 use Ronu\PaymentGateways\Orchestration\Laravel\Products\ActorResolver;
 use Ronu\PaymentGateways\Orchestration\Laravel\Products\Events\PaymentSubjectCompensationRequested;
 use Ronu\PaymentGateways\Orchestration\Laravel\Products\Events\PaymentSubjectDelivered;
+use Ronu\PaymentGateways\Orchestration\Laravel\Products\Events\PaymentSubjectFailed;
 use Ronu\PaymentGateways\Orchestration\Laravel\Products\Events\PaymentSubjectDisputed;
 use Ronu\PaymentGateways\Orchestration\Laravel\Products\Events\PaymentSubjectEvent;
 use Ronu\PaymentGateways\Orchestration\Laravel\Products\Events\PaymentSubjectRefunded;
@@ -354,6 +355,46 @@ final class TableSubjectAdapterTest extends TestCase
         $adapter->compensate('c-1', 'C-13', $this->payment());
         self::assertSame(1, $this->capsule->getDatabaseManager()->connection('shop')->table('subject_notifications')->where('event_id', 'c-1')->count());
         self::assertInstanceOf(PaymentSubjectCompensationRequested::class, $this->events[0]);
+    }
+
+    /** @return array<string, int|string> */
+    private function failed(string $subject, string $state = 'failed'): array
+    {
+        return ['version' => 1, 'reference' => 'ref-'.$subject, 'subject' => $subject, 'minor' => '12000', 'currency' => 'ARS', 'state' => $state];
+    }
+
+    public function test_a_failed_payment_is_recorded_once_announced_while_pending_and_keeps_the_status(): void
+    {
+        $this->subject('C-14');
+        $adapter = $this->adapter();
+        $adapter->release('f-1', 'C-14#2', $this->failed('C-14#2'));
+        // The same event again (worker retry): recorded once, announced again for idempotent listeners.
+        $adapter->release('f-1', 'C-14#2', $this->failed('C-14#2'));
+        self::assertSame([PaymentSubjectFailed::class, PaymentSubjectFailed::class], array_map(fn ($e) => $e::class, $this->events));
+        self::assertSame(['f-1', 'C-14', 2, 'failed'], [$this->events[0]->eventId, $this->events[0]->subject, $this->events[0]->attempt, $this->events[0]->payload['state']]);
+        $notifications = $this->capsule->getDatabaseManager()->connection('shop')->table('subject_notifications')->where('event_id', 'f-1')->get();
+        self::assertCount(1, $notifications);
+        self::assertSame('payment.failed', $notifications[0]->type);
+        // The row stays payable: the buyer may still pay on the hosted checkout, and delivery works as usual.
+        self::assertSame('pending', $this->statusOf('C-14'));
+        self::assertTrue($adapter->deliver('evt-14', 'C-14#3', $this->payment()));
+        self::assertSame('paid', $this->statusOf('C-14'));
+        // A late replay of the failure after the row was paid releases nothing.
+        $adapter->release('f-1', 'C-14#2', $this->failed('C-14#2'));
+        self::assertSame([PaymentSubjectFailed::class, PaymentSubjectFailed::class, PaymentSubjectDelivered::class], array_map(fn ($e) => $e::class, $this->events));
+    }
+
+    public function test_a_failed_payment_of_a_paid_moved_or_missing_subject_does_nothing(): void
+    {
+        $this->subject('C-15', ['status' => 'paid']);
+        $this->subject('C-16', ['status' => 'archived']);
+        $adapter = $this->adapter();
+        $adapter->release('f-15', 'C-15', $this->failed('C-15', 'canceled'));
+        $adapter->release('f-16', 'C-16', $this->failed('C-16'));
+        $adapter->release('f-17', 'C-17', $this->failed('C-17'));
+        self::assertSame([], $this->events);
+        self::assertSame(0, $this->capsule->getDatabaseManager()->connection('shop')->table('subject_notifications')->count());
+        self::assertSame(['paid', 'archived'], [$this->statusOf('C-15'), $this->statusOf('C-16')]);
     }
 
     public function test_the_actor_comes_from_the_project_resolver(): void

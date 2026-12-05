@@ -14,12 +14,14 @@ use Psr\Log\LoggerInterface;
 use Ronu\PaymentGateways\Money;
 use Ronu\PaymentGateways\Orchestration\Actor;
 use Ronu\PaymentGateways\Orchestration\Contracts\ManualCompensation;
+use Ronu\PaymentGateways\Orchestration\Contracts\ReleasesUnpaidSubjects;
 use Ronu\PaymentGateways\Orchestration\Laravel\ProductAdapter;
 use Ronu\PaymentGateways\Orchestration\Laravel\Products\Events\PaymentSubjectCompensationAcknowledged;
 use Ronu\PaymentGateways\Orchestration\Laravel\Products\Events\PaymentSubjectCompensationRequested;
 use Ronu\PaymentGateways\Orchestration\Laravel\Products\Events\PaymentSubjectDelivered;
 use Ronu\PaymentGateways\Orchestration\Laravel\Products\Events\PaymentSubjectDisputed;
 use Ronu\PaymentGateways\Orchestration\Laravel\Products\Events\PaymentSubjectEvent;
+use Ronu\PaymentGateways\Orchestration\Laravel\Products\Events\PaymentSubjectFailed;
 use Ronu\PaymentGateways\Orchestration\Laravel\Products\Events\PaymentSubjectRefunded;
 use Ronu\PaymentGateways\Orchestration\Laravel\Products\Events\PaymentSubjectRejected;
 use Ronu\PaymentGateways\Orchestration\PaymentError;
@@ -31,7 +33,8 @@ use Ronu\PaymentGateways\Orchestration\SubjectAttempt;
  *
  * The product creates the row WITH its price; this adapter reads it, lets the orchestration charge it and,
  * once the money is captured, marks it paid. Whatever else must happen (grant access, ship, email) is a
- * listener of the events in `Events\`, dispatched after commit and at least once.
+ * listener of the events in `Events\`, dispatched after commit and at least once. A payment that ends without
+ * money is announced too (PaymentSubjectFailed), without touching the row.
  *
  * Two tables of the project back it, on the same connection as the subject so every decision is atomic
  * with the row it changes:
@@ -39,7 +42,7 @@ use Ronu\PaymentGateways\Orchestration\SubjectAttempt;
  *  - notifications: event_id (unique), subject, type, observation_version, minor (nullable),
  *                   currency (nullable), state (nullable), created_at
  */
-final class TableSubjectAdapter implements ProductAdapter, ManualCompensation
+final class TableSubjectAdapter implements ProductAdapter, ManualCompensation, ReleasesUnpaidSubjects
 {
     private ?ProductConfiguration $configuration = null;
 
@@ -206,6 +209,36 @@ final class TableSubjectAdapter implements ProductAdapter, ManualCompensation
         $this->dispatch(new PaymentSubjectCompensationRequested($eventId, SubjectAttempt::base($subject), SubjectAttempt::number($subject), $payment));
     }
 
+    /**
+     * The payment ended without money (0.13.0). Records `payment.failed` once per eventId and announces
+     * PaymentSubjectFailed, only while the row still exists and is pending; the row's status is NOT changed
+     * (the buyer may still pay on a hosted checkout, and deliver() then works as usual).
+     *
+     * A replay announces again, like every other event (a crash after commit must not lose it), but only
+     * while the row is still pending: once a later attempt paid it, nothing is released any more.
+     */
+    public function release(string $eventId, string $subject, array $payload): void
+    {
+        $c = $this->configuration();
+        $announce = $this->db()->transaction(function () use ($c, $eventId, $subject, $payload): bool {
+            $row = $this->rows()->where($c->reference, SubjectAttempt::base($subject))->lockForUpdate()->first();
+            if ($row === null) {
+                // Nothing left to release: unlike a delivery, there is no money that could be lost.
+                return false;
+            }
+            $row = (array) $row;
+            if (!in_array($this->statusCode($row), $c->payable, true)) {
+                // Paid meanwhile (a retry on the hosted checkout) or moved elsewhere by the product.
+                return false;
+            }
+            $this->record($row, $eventId, $subject, 'payment.failed', 0, $payload);
+            return true;
+        });
+        if ($announce) {
+            $this->dispatch(new PaymentSubjectFailed($eventId, SubjectAttempt::base($subject), SubjectAttempt::number($subject), $payload));
+        }
+    }
+
     public function acknowledgeCompensation(string $receiptId, string $subject, array $acknowledgement): void
     {
         $this->notify($receiptId, $subject, 'compensation_acknowledged', 0, []);
@@ -234,35 +267,44 @@ final class TableSubjectAdapter implements ProductAdapter, ManualCompensation
      * ignoring an observation older than one already applied (events may arrive out of order).
      *
      * @param array<string, mixed> $payload
-     * @return array{minor: int, full: bool}
+     * @return array{minor: int, full: bool, recorded: bool}
      */
     private function notify(string $eventId, string $subject, string $type, int $version, array $payload): array
     {
+        return $this->db()->transaction(fn (): array => $this->record($this->lockedRow($subject), $eventId, $subject, $type, $version, $payload));
+    }
+
+    /**
+     * notify() on a row already locked by the caller's transaction. `recorded` is false for a replay.
+     *
+     * @param array<string, mixed> $row
+     * @param array<string, mixed> $payload
+     * @return array{minor: int, full: bool, recorded: bool}
+     */
+    private function record(array $row, string $eventId, string $subject, string $type, int $version, array $payload): array
+    {
         $c = $this->configuration();
-        return $this->db()->transaction(function () use ($c, $eventId, $subject, $type, $version, $payload): array {
-            $row = $this->lockedRow($subject);
-            $notifications = $this->db()->table($c->notificationsTable);
-            $existing = (clone $notifications)->where('event_id', $eventId)->first();
-            if ($existing !== null) {
-                if ($existing->subject !== $subject || $existing->type !== $type || (int) $existing->observation_version !== $version) {
-                    throw new PaymentError('receipt_conflict', 409);
-                }
-            } else {
-                (clone $notifications)->insert([
-                    'event_id' => $eventId, 'subject' => $subject, 'type' => $type, 'observation_version' => $version,
-                    'minor' => isset($payload['minor']) ? (int) $payload['minor'] : null,
-                    'currency' => $payload['currency'] ?? null, 'state' => $payload['state'] ?? null, 'created_at' => self::now(),
-                ]);
+        $notifications = $this->db()->table($c->notificationsTable);
+        $existing = (clone $notifications)->where('event_id', $eventId)->first();
+        if ($existing !== null) {
+            if ($existing->subject !== $subject || $existing->type !== $type || (int) $existing->observation_version !== $version) {
+                throw new PaymentError('receipt_conflict', 409);
             }
-            $refundedMinor = (int) (clone $notifications)->where('subject', $subject)->where('type', 'payment.refunded')->sum('minor');
-            $paidMinor = $this->amount($row)->minor;
-            $full = $refundedMinor >= $paidMinor;
-            $newest = (int) (clone $notifications)->where('subject', $subject)->whereIn('type', ['payment.refunded', 'payment.dispute_updated'])->max('observation_version');
-            if ($existing === null && $version >= $newest) {
-                $this->project($row, $type, $payload, $full);
-            }
-            return ['minor' => $refundedMinor, 'full' => $full];
-        });
+        } else {
+            (clone $notifications)->insert([
+                'event_id' => $eventId, 'subject' => $subject, 'type' => $type, 'observation_version' => $version,
+                'minor' => isset($payload['minor']) ? (int) $payload['minor'] : null,
+                'currency' => $payload['currency'] ?? null, 'state' => $payload['state'] ?? null, 'created_at' => self::now(),
+            ]);
+        }
+        $refundedMinor = (int) (clone $notifications)->where('subject', $subject)->where('type', 'payment.refunded')->sum('minor');
+        $paidMinor = $this->amount($row)->minor;
+        $full = $refundedMinor >= $paidMinor;
+        $newest = (int) (clone $notifications)->where('subject', $subject)->whereIn('type', ['payment.refunded', 'payment.dispute_updated'])->max('observation_version');
+        if ($existing === null && $version >= $newest) {
+            $this->project($row, $type, $payload, $full);
+        }
+        return ['minor' => $refundedMinor, 'full' => $full, 'recorded' => $existing === null];
     }
 
     /**

@@ -18,7 +18,10 @@ Mercado Pago · Stripe · PayPal — el mismo código, en el emulador y en produ
 
 </div>
 
-La versión **0.9.0-alpha.2** deja rastro de los fallos que la orquestación responde en lugar de lanzar
+La versión **0.13.0-alpha.1** completa el adaptador genérico de producto: si un pago termina sin dinero,
+`TableSubjectAdapter` emite `PaymentSubjectFailed` para que el proyecto libere lo que retenía
+([docs/adaptador-de-producto.md](docs/adaptador-de-producto.md#pago-fallido-paymentsubjectfailed-0130)).
+La **0.9.0-alpha.2** dejó rastro de los fallos que la orquestación responde en lugar de lanzar
 (log y evento `PaymentFailureReported`): [docs/orquestacion.md](docs/orquestacion.md#fallos-que-no-se-lanzan).
 La **0.9.0-alpha.1** añadió cuentas reales de Mercado Pago Checkout Pro (`environment` `sandbox` o
 `live`) a la orquestación: [docs/cuenta-real-mercadopago.md](docs/cuenta-real-mercadopago.md).
@@ -47,11 +50,11 @@ configuración generada. La apertura de ventas requiere `--emulator` explícito 
 ## 📦 Instalar
 
 ```bash
-composer require ronu/payment-gateways:0.9.0-alpha.2
+composer require ronu/payment-gateways:0.13.0-alpha.1
 ```
 
 Disponible en [Packagist](https://packagist.org/packages/ronu/payment-gateways).
-La línea 0.8 sigue en alpha; el comando fija la versión explícitamente.
+La línea 0.x sigue en alpha; el comando fija la versión explícitamente.
 
 PHP ≥ 8.2 con `ext-json` y `ext-openssl`. El núcleo no depende de ningún framework; el puente de Laravel se registra solo.
 

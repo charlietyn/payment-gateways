@@ -144,9 +144,52 @@ los listeners deben ser idempotentes por `eventId`.
 | `PaymentSubjectCompensationAcknowledged` | el operador registró cómo se resolvió | cerrar la tarea |
 | `PaymentSubjectRefunded` (`refundedMinor`, `full`) | reembolso completado | revocar acceso si `full` |
 | `PaymentSubjectDisputed` (`state`) | contracargo abierto, ganado o perdido | congelar o restaurar |
+| `PaymentSubjectFailed` (0.13.0) | el pago terminó **sin dinero** (`payload['state']`: `failed` o `canceled`) con la fila aún pendiente | devolver stock, una plaza o un cupo |
 
 Laravel resuelve los listeners por clase concreta (o interfaz), **no por clase padre**: escucha cada evento por
 su nombre o usa el comodín `Ronu\PaymentGateways\Orchestration\Laravel\Products\Events\*`.
+
+#### Pago fallido (`PaymentSubjectFailed`, 0.13.0)
+
+`TableSubjectAdapter` implementa `Contracts\ReleasesUnpaidSubjects` (§2.1): cuando el pago termina sin dinero,
+anota `payment.failed` en la tabla de notificaciones y emite `PaymentSubjectFailed`. Solo lo hace si la fila
+existe y **sigue en un estado de `status.payable`**; si ya está pagada, la movió el producto o no existe, no
+hace nada. La notificación se anota una vez por `eventId`; el evento, como los demás, **al menos una vez**
+(un reintento lo emite de nuevo), pero nunca después de que la fila se haya pagado: el listener debe ser
+idempotente por `eventId`.
+
+**La fila no cambia de estado.** Con un checkout alojado el comprador puede reintentar en la página del
+proveedor y pagar después; entonces `deliver()` actúa como siempre y llega `PaymentSubjectDelivered`. Qué se
+libera, y si la fila deja de ser pagable, lo decide el proyecto en su listener: la librería no conoce stock,
+cupos ni reservas.
+
+```php
+use Illuminate\Support\Facades\DB;
+use Ronu\PaymentGateways\Orchestration\Laravel\Products\Events\PaymentSubjectFailed;
+
+// AppServiceProvider::boot(): Event::listen(PaymentSubjectFailed::class, ReturnStockWhenPaymentFails::class);
+final class ReturnStockWhenPaymentFails
+{
+    public function handle(PaymentSubjectFailed $event): void
+    {
+        DB::transaction(function () use ($event): void {
+            // Idempotente por eventId: la tabla stock_releases del proyecto tiene event_id único.
+            if (DB::table('stock_releases')->where('event_id', $event->eventId)->exists()) {
+                return;
+            }
+            $order = DB::table('orders')->where('code', $event->subject)->lockForUpdate()->first();
+            DB::table('products')->where('id', $order->product_id)->increment('stock', $order->quantity);
+            DB::table('stock_releases')->insert(['event_id' => $event->eventId, 'order_code' => $event->subject]);
+            // Opcional: si devolviste el stock, saca la fila de los estados pagables. Un cobro posterior
+            // se rechaza entonces (`not_payable`) y se compensa.
+            // DB::table('orders')->where('code', $event->subject)->update(['status' => 'cancelled']);
+        });
+    }
+}
+```
+
+Si la fila sigue pagable y el comprador paga después, el proyecto vuelve a retener lo suyo al recibir
+`PaymentSubjectDelivered` (o deja la fila fuera de los estados pagables en el listener, como arriba).
 
 ### 1.5 Tablas de soporte (misma conexión que el sujeto)
 
@@ -171,6 +214,9 @@ mismo contrato: precio y dueño autoritativos en `resolve`, entrega deduplicada 
 viejas. Si quiere reintentos o sujetos compartidos, lo declara en su `Quote` (`retryable`, `shared`).
 
 ### 2.1 Soltar lo retenido cuando el pago falla (`ReleasesUnpaidSubjects`, 0.12.0)
+
+`TableSubjectAdapter` ya la implementa desde 0.13.0 (§1.4, `PaymentSubjectFailed`). Esta sección es para un
+adaptador propio, que sigue sin estar obligado a implementarla.
 
 Un adaptador que retiene algo mientras el pago está abierto (una plaza, el cupo de un local, stock) puede
 implementar además `Contracts\ReleasesUnpaidSubjects`. El worker le llama `release($eventId, $subject,
